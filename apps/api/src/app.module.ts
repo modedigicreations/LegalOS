@@ -1,0 +1,26 @@
+import { Controller, Get, Module } from '@nestjs/common';
+import { LEGALOS_NON_RELIANCE_DISCLAIMER } from '@legalos/contracts';
+import { AuthModule } from './auth/auth.module.js';
+import { MattersModule } from './matters/matters.module.js';
+import { PortalModule } from './portal/portal.module.js';
+import { Public, SecurityModule } from './security/security.module.js';
+
+@Controller('api/v1/health')
+export class HealthController {
+  @Public()
+  @Get()
+  check() {
+    return {
+      status: 'ok',
+      service: 'legalos-api',
+      securityPosture: 'HIGH_ASSURANCE_RLS_WORM_HASHCHAIN',
+      guardrail: LEGALOS_NON_RELIANCE_DISCLAIMER,
+    };
+  }
+}
+
+@Module({
+  imports: [SecurityModule, AuthModule, MattersModule, PortalModule],
+  controllers: [HealthController],
+})
+export class AppModule {}

@@ -1,0 +1,22 @@
+{
+  "name": "legalos-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LegalOS – Security-First Platform for Legal Work, Conveyancing & Corporate Compliance",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "test:security": "node --test tests/security/*.test.mjs",
+    "dev:api": "npm run start --workspace=@legalos/api",
+    "dev:web": "npm run dev --workspace=@legalos/web"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

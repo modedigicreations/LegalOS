@@ -1,0 +1,569 @@
+import { z } from 'zod';
+
+// ============================================================================
+// 1. PRODUCT GUARDRAILS & CANONICAL CONSTANTS
+// ============================================================================
+
+export const LEGALOS_NON_RELIANCE_DISCLAIMER =
+  'LegalOS tracks, organises and documents legal work. It does not certify title, give legal advice, or replace professional or company-secretarial judgement.';
+
+export const TenantTypeSchema = z.enum(['LAW_FIRM', 'BUSINESS']);
+export type TenantType = z.infer<typeof TenantTypeSchema>;
+
+export const LegalModuleSchema = z.enum([
+  'PROPERTY',
+  'CONTRACTS',
+  'COMPLIANCE',
+  'LITIGATION',
+]);
+export type LegalModule = z.infer<typeof LegalModuleSchema>;
+
+export const JurisdictionCodeSchema = z.enum([
+  'NG',
+  'GB',
+  'KE',
+  'ZA',
+  'US',
+  'GLOBAL',
+]);
+export type JurisdictionCode = z.infer<typeof JurisdictionCodeSchema>;
+
+export const CurrencyCodeSchema = z.enum(['NGN', 'USD', 'GBP', 'EUR']);
+export type CurrencyCode = z.infer<typeof CurrencyCodeSchema>;
+
+// ============================================================================
+// 2. ROLES, PERMISSIONS & HIGH-ASSURANCE STEP-UP POLICY
+// ============================================================================
+
+export const StaffRoleSchema = z.enum([
+  'MANAGING_PARTNER',
+  'PARTNER',
+  'LAWYER',
+  'PARALEGAL',
+  'COMPLIANCE_OFFICER',
+  'FINANCE',
+]);
+export type StaffRole = z.infer<typeof StaffRoleSchema>;
+
+export const PartyRoleSchema = z.enum([
+  'CLIENT',
+  'BUYER',
+  'SELLER',
+  'AGENT',
+  'SURVEYOR',
+  'EXTERNAL_COUNSEL',
+  'COUNTERPARTY',
+  'REGULATOR',
+]);
+export type PartyRole = z.infer<typeof PartyRoleSchema>;
+
+export const VisibilityScopeSchema = z.enum([
+  'INTERNAL_ONLY',
+  'ALL_PORTAL_PARTIES',
+  'SELECTED_PARTY_ROLES',
+]);
+export type VisibilityScope = z.infer<typeof VisibilityScopeSchema>;
+
+export const PermissionSchema = z.enum([
+  'tenant:manage_modules',
+  'tenant:manage_security',
+  'matter:create',
+  'matter:read',
+  'matter:update',
+  'matter:restrict',
+  'ethical_wall:manage',
+  'party:manage',
+  'party_visibility:grant',
+  'vault:upload',
+  'vault:read',
+  'ai:review_verify',
+  'task:manage',
+  'obligation:manage',
+  'milestone:verify',
+  'payment_stage:manage',
+  'payment_stage:verify',
+  'portal_intake:review',
+  'audit:read',
+  'audit:verify',
+]);
+export type Permission = z.infer<typeof PermissionSchema>;
+
+export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = {
+  MANAGING_PARTNER: PermissionSchema.options,
+  PARTNER: [
+    'matter:create',
+    'matter:read',
+    'matter:update',
+    'matter:restrict',
+    'ethical_wall:manage',
+    'party:manage',
+    'party_visibility:grant',
+    'vault:upload',
+    'vault:read',
+    'ai:review_verify',
+    'task:manage',
+    'obligation:manage',
+    'milestone:verify',
+    'payment_stage:manage',
+    'payment_stage:verify',
+    'portal_intake:review',
+    'audit:read',
+    'audit:verify',
+  ],
+  LAWYER: [
+    'matter:create',
+    'matter:read',
+    'matter:update',
+    'party:manage',
+    'party_visibility:grant',
+    'vault:upload',
+    'vault:read',
+    'ai:review_verify',
+    'task:manage',
+    'obligation:manage',
+    'milestone:verify',
+    'payment_stage:manage',
+    'payment_stage:verify',
+    'portal_intake:review',
+    'audit:read',
+  ],
+  PARALEGAL: [
+    'matter:read',
+    'matter:update',
+    'vault:upload',
+    'vault:read',
+    'task:manage',
+    'obligation:manage',
+  ],
+  COMPLIANCE_OFFICER: [
+    'matter:create',
+    'matter:read',
+    'matter:update',
+    'vault:upload',
+    'vault:read',
+    'ai:review_verify',
+    'task:manage',
+    'obligation:manage',
+    'milestone:verify',
+    'audit:read',
+    'audit:verify',
+  ],
+  FINANCE: [
+    'matter:read',
+    'vault:read',
+    'payment_stage:manage',
+    'payment_stage:verify',
+    'audit:read',
+  ],
+};
+
+export const STEP_UP_MFA_PERMISSIONS = new Set<Permission>([
+  'ai:review_verify',
+  'milestone:verify',
+  'payment_stage:verify',
+  'ethical_wall:manage',
+  'party_visibility:grant',
+  'tenant:manage_security',
+]);
+
+export function hasStaffPermission(role: StaffRole, perm: Permission): boolean {
+  return STAFF_ROLE_PERMISSIONS[role].includes(perm);
+}
+
+export function requiresMfaStepUp(perm: Permission): boolean {
+  return STEP_UP_MFA_PERMISSIONS.has(perm);
+}
+
+export function canExternalPartyViewItem(params: {
+  visibilityScope: VisibilityScope;
+  allowedPartyRoles: readonly PartyRole[];
+  viewerPartyRole: PartyRole;
+}): boolean {
+  if (params.visibilityScope === 'INTERNAL_ONLY') {
+    return false;
+  }
+  if (params.visibilityScope === 'ALL_PORTAL_PARTIES') {
+    return true;
+  }
+  return params.allowedPartyRoles.includes(params.viewerPartyRole);
+}
+
+// ============================================================================
+// 3. STATE MACHINES: AI HUMAN REVIEW, MILESTONES & PAYMENT STAGING
+// ============================================================================
+
+export const MatterStatusSchema = z.enum([
+  'INTAKE',
+  'ACTIVE',
+  'ON_HOLD',
+  'COMPLETED',
+  'ARCHIVED',
+]);
+export type MatterStatus = z.infer<typeof MatterStatusSchema>;
+
+export const DocumentCategorySchema = z.enum([
+  'TITLE_DEED',
+  'CERTIFICATE_OF_OCCUPANCY',
+  'SURVEY_PLAN',
+  'SEARCH_REPORT',
+  'GOVERNMENT_CONSENT',
+  'CONTRACT_OF_SALE',
+  'DEED_OF_ASSIGNMENT',
+  'CAC_FILING',
+  'PAYMENT_RECEIPT',
+  'CORRESPONDENCE',
+  'IDENTITY_KYC',
+  'COURT_PROCESS',
+  'OTHER',
+]);
+export type DocumentCategory = z.infer<typeof DocumentCategorySchema>;
+
+export const AiReviewStatusSchema = z.enum([
+  'PENDING_REVIEW',
+  'VERIFIED',
+  'EDITED_AND_VERIFIED',
+  'REJECTED',
+]);
+export type AiReviewStatus = z.infer<typeof AiReviewStatusSchema>;
+
+/**
+ * Guardrail: AI extractions MUST NEVER be relied upon, trigger external
+ * obligations/reminders, or surface on the Client Portal until verified by a human.
+ */
+export function isAiExtractionHumanVerified(status: AiReviewStatus): boolean {
+  return status === 'VERIFIED' || status === 'EDITED_AND_VERIFIED';
+}
+
+export const DueDiligenceCategorySchema = z.enum([
+  'TITLE_VERIFICATION',
+  'OFFICIAL_SEARCH',
+  'SURVEY_CHARTING',
+  'GOVERNMENT_CONSENT',
+  'CORPORATE_DUE_DILIGENCE',
+  'EXECUTION_AND_PERFECTION',
+]);
+export type DueDiligenceCategory = z.infer<typeof DueDiligenceCategorySchema>;
+
+export const DueDiligenceStatusSchema = z.enum([
+  'PENDING',
+  'IN_PROGRESS',
+  'ISSUE_FLAGGED',
+  'VERIFIED',
+  'WAIVED',
+]);
+export type DueDiligenceStatus = z.infer<typeof DueDiligenceStatusSchema>;
+
+export const MilestoneStatusSchema = z.enum([
+  'PENDING',
+  'IN_PROGRESS',
+  'VERIFIED',
+]);
+export type MilestoneStatus = z.infer<typeof MilestoneStatusSchema>;
+
+export const PaymentStageStatusSchema = z.enum([
+  'LOCKED_PENDING_MILESTONES',
+  'READY_FOR_PAYMENT',
+  'PROOF_SUBMITTED',
+  'LAWYER_VERIFIED',
+]);
+export type PaymentStageStatus = z.infer<typeof PaymentStageStatusSchema>;
+
+export function computePaymentStageGate(params: {
+  currentStatus: PaymentStageStatus;
+  prerequisiteMilestones: ReadonlyArray<{
+    id: string;
+    status: MilestoneStatus;
+    evidenceDocumentVersionId?: string | null;
+  }>;
+}): {
+  unlocked: boolean;
+  effectiveStatus: PaymentStageStatus;
+  blockingMilestoneIds: string[];
+} {
+  const blocking = params.prerequisiteMilestones
+    .filter((m) => m.status !== 'VERIFIED')
+    .map((m) => m.id);
+
+  if (blocking.length > 0) {
+    return {
+      unlocked: false,
+      effectiveStatus: 'LOCKED_PENDING_MILESTONES',
+      blockingMilestoneIds: blocking,
+    };
+  }
+
+  if (params.currentStatus === 'LOCKED_PENDING_MILESTONES') {
+    return {
+      unlocked: true,
+      effectiveStatus: 'READY_FOR_PAYMENT',
+      blockingMilestoneIds: [],
+    };
+  }
+
+  return {
+    unlocked: true,
+    effectiveStatus: params.currentStatus,
+    blockingMilestoneIds: [],
+  };
+}
+
+export const PortalIntakeStatusSchema = z.enum([
+  'QUARANTINED_PENDING_REVIEW',
+  'PROMOTED_TO_VAULT',
+  'REJECTED',
+]);
+export type PortalIntakeStatus = z.infer<typeof PortalIntakeStatusSchema>;
+
+export const CrossModuleLinkTypeSchema = z.enum([
+  'PROPERTY_TO_CONTRACTS',
+  'CONTRACTS_TO_LITIGATION',
+  'CONTRACTS_COMPLIANCE_SYNC',
+  'COMPLIANCE_TO_PROPERTY',
+]);
+export type CrossModuleLinkType = z.infer<typeof CrossModuleLinkTypeSchema>;
+
+export const ReminderChannelSchema = z.enum(['EMAIL', 'SMS', 'WHATSAPP']);
+export type ReminderChannel = z.infer<typeof ReminderChannelSchema>;
+
+// ============================================================================
+// 4. BUILT-IN CONVEYANCING JURISDICTION PACKS (NIGERIA DEFAULT + GLOBAL)
+// ============================================================================
+
+export interface ConveyancingTemplateItem {
+  code: string;
+  title: string;
+  category: DueDiligenceCategory;
+  authorityOrRegistry: string;
+  requiresEvidenceDocument: boolean;
+  defaultVisibleToPartyRoles: PartyRole[];
+}
+
+export const NIGERIA_CONVEYANCING_PACK: readonly ConveyancingTemplateItem[] = [
+  {
+    code: 'NG-DD-01',
+    title: 'Root of Title Inspection (C of O / Registered Deed / Gazette)',
+    category: 'TITLE_VERIFICATION',
+    authorityOrRegistry: 'State Lands Bureau / Deeds Registry',
+    requiresEvidenceDocument: true,
+    defaultVisibleToPartyRoles: ['CLIENT', 'BUYER', 'SELLER', 'EXTERNAL_COUNSEL'],
+  },
+  {
+    code: 'NG-DD-02',
+    title: 'Official Land Registry Encumbrance & Charge Search',
+    category: 'OFFICIAL_SEARCH',
+    authorityOrRegistry: 'State Land Registry',
+    requiresEvidenceDocument: true,
+    defaultVisibleToPartyRoles: ['CLIENT', 'BUYER', 'EXTERNAL_COUNSEL'],
+  },
+  {
+    code: 'NG-DD-03',
+    title: 'Survey Plan Charting & Acquisition Clearance Verification',
+    category: 'SURVEY_CHARTING',
+    authorityOrRegistry: 'Office of the State Surveyor-General',
+    requiresEvidenceDocument: true,
+    defaultVisibleToPartyRoles: ['CLIENT', 'BUYER', 'SURVEYOR', 'AGENT'],
+  },
+  {
+    code: 'NG-DD-04',
+    title: 'Corporate Vendor / Developer CAC Status & Charge Search',
+    category: 'CORPORATE_DUE_DILIGENCE',
+    authorityOrRegistry: 'Corporate Affairs Commission (CAC)',
+    requiresEvidenceDocument: true,
+    defaultVisibleToPartyRoles: ['CLIENT', 'BUYER', 'SELLER', 'EXTERNAL_COUNSEL'],
+  },
+  {
+    code: 'NG-DD-05',
+    title: 'Lis Pendens / Court Litigation & Probate Registry Search',
+    category: 'OFFICIAL_SEARCH',
+    authorityOrRegistry: 'High Court & Probate Registry',
+    requiresEvidenceDocument: true,
+    defaultVisibleToPartyRoles: ['CLIENT', 'BUYER', 'EXTERNAL_COUNSEL'],
+  },
+  {
+    code: 'NG-DD-06',
+    title: "Governor's Consent, Stamp Duties & Deed Registration Perfection",
+    category: 'GOVERNMENT_CONSENT',
+    authorityOrRegistry: 'Lands Bureau & Federal/State Internal Revenue Service',
+    requiresEvidenceDocument: true,
+    defaultVisibleToPartyRoles: ['CLIENT', 'BUYER', 'SELLER', 'AGENT'],
+  },
+];
+
+// ============================================================================
+// 5. API REQUEST / RESPONSE SCHEMAS
+// ============================================================================
+
+export const RegisterTenantSchema = z.object({
+  tenantName: z.string().min(2).max(120),
+  tenantType: TenantTypeSchema.default('LAW_FIRM'),
+  jurisdiction: JurisdictionCodeSchema.default('NG'),
+  defaultCurrency: CurrencyCodeSchema.default('NGN'),
+  enabledModules: z.array(LegalModuleSchema).min(1).default(['PROPERTY']),
+  requireMfaStepUp: z.boolean().default(true),
+  adminFullName: z.string().min(2).max(120),
+  adminEmail: z.string().email(),
+  adminPassword: z.string().min(12).max(128),
+});
+export type RegisterTenantInput = z.infer<typeof RegisterTenantSchema>;
+
+export const LoginSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(1),
+  tenantId: z.string().uuid().optional(),
+  totpCode: z.string().regex(/^\d{6}$/).optional(),
+});
+export type LoginInput = z.infer<typeof LoginSchema>;
+
+export const StepUpMfaSchema = z.object({
+  totpCode: z.string().regex(/^\d{6}$/),
+  purpose: PermissionSchema,
+});
+export type StepUpMfaInput = z.infer<typeof StepUpMfaSchema>;
+
+export const CreateMatterSchema = z.object({
+  title: z.string().min(3).max(200),
+  referenceCode: z.string().min(3).max(50),
+  module: LegalModuleSchema.default('PROPERTY'),
+  jurisdiction: JurisdictionCodeSchema.default('NG'),
+  currency: CurrencyCodeSchema.default('NGN'),
+  description: z.string().max(2000).optional(),
+  isRestricted: z.boolean().default(false),
+  propertyDetails: z
+    .object({
+      propertyAddress: z.string().min(5).max(300),
+      titleType: z.string().min(2).max(120),
+      titleReferenceNumber: z.string().max(120).optional(),
+      surveyPlanNumber: z.string().max(120).optional(),
+      localGovernmentArea: z.string().max(120).optional(),
+      stateOrRegion: z.string().max(120).default('Lagos'),
+      agreedPurchasePriceMinor: z.number().int().nonnegative(),
+      seedDefaultConveyancingPack: z.boolean().default(true),
+    })
+    .optional(),
+});
+export type CreateMatterInput = z.infer<typeof CreateMatterSchema>;
+
+export const AddMatterPartySchema = z.object({
+  email: z.string().email(),
+  fullName: z.string().min(2).max(140),
+  organizationName: z.string().max(140).optional(),
+  partyRole: PartyRoleSchema,
+  phoneWhatsapp: z.string().max(32).optional(),
+  sensitiveTaxOrRegId: z.string().max(100).optional(),
+  portalAccessEnabled: z.boolean().default(true),
+  canSubmitQuarantinedIntake: z.boolean().default(false),
+});
+export type AddMatterPartyInput = z.infer<typeof AddMatterPartySchema>;
+
+export const EthicalWallRuleSchema = z.object({
+  excludedUserId: z.string().uuid(),
+  reason: z.string().min(5).max(500),
+});
+export type EthicalWallRuleInput = z.infer<typeof EthicalWallRuleSchema>;
+
+export const UploadDocumentSchema = z.object({
+  title: z.string().min(2).max(200),
+  fileName: z.string().min(1).max(255),
+  mimeType: z.string().min(3).max(120),
+  category: DocumentCategorySchema.default('OTHER'),
+  contentBase64: z.string().min(4),
+  extractedTextHint: z.string().max(50000).optional(),
+  parentDocumentId: z.string().uuid().optional(),
+  visibilityScope: VisibilityScopeSchema.default('INTERNAL_ONLY'),
+  visibleToPartyRoles: z.array(PartyRoleSchema).default([]),
+});
+export type UploadDocumentInput = z.infer<typeof UploadDocumentSchema>;
+
+export const ReviewAiExtractionSchema = z.object({
+  decision: z.enum(['VERIFIED', 'EDITED_AND_VERIFIED', 'REJECTED']),
+  reviewerNotes: z.string().max(1000).optional(),
+  approvedClassification: DocumentCategorySchema.optional(),
+  approvedSummary: z.string().max(2000).optional(),
+  approvedParties: z.array(z.string()).optional(),
+  approvedReferenceNumbers: z.array(z.string()).optional(),
+  approvedObligations: z
+    .array(
+      z.object({
+        title: z.string().min(2).max(200),
+        dueDateIso: z.string(),
+        obligationType: z.enum([
+          'FILING',
+          'RENEWAL',
+          'PAYMENT_TERM',
+          'DELIVERABLE',
+          'CONSENT_EXPIRY',
+          'HEARING_DATE',
+        ]),
+        reminderChannels: z.array(ReminderChannelSchema).default(['EMAIL']),
+      }),
+    )
+    .optional(),
+});
+export type ReviewAiExtractionInput = z.infer<typeof ReviewAiExtractionSchema>;
+
+export const CreateMilestoneSchema = z.object({
+  title: z.string().min(2).max(200),
+  description: z.string().max(1000).optional(),
+  sequenceOrder: z.number().int().min(1),
+  dueDateIso: z.string().optional(),
+  visibilityScope: VisibilityScopeSchema.default('ALL_PORTAL_PARTIES'),
+  visibleToPartyRoles: z
+    .array(PartyRoleSchema)
+    .default(['CLIENT', 'BUYER', 'SELLER']),
+});
+export type CreateMilestoneInput = z.infer<typeof CreateMilestoneSchema>;
+
+export const VerifyMilestoneSchema = z.object({
+  evidenceDocumentVersionId: z.string().uuid(),
+  verificationNotes: z.string().min(3).max(1000),
+});
+export type VerifyMilestoneInput = z.infer<typeof VerifyMilestoneSchema>;
+
+export const CreatePaymentStageSchema = z.object({
+  stageName: z.string().min(2).max(160),
+  sequenceOrder: z.number().int().min(1),
+  amountMinor: z.number().int().positive(),
+  currency: CurrencyCodeSchema.default('NGN'),
+  beneficiaryLabel: z.string().min(2).max(160),
+  escrowOrAccountInstructions: z.string().max(500).optional(),
+  prerequisiteMilestoneIds: z.array(z.string().uuid()).min(1),
+  visibleToPartyRoles: z
+    .array(PartyRoleSchema)
+    .default(['CLIENT', 'BUYER', 'SELLER']),
+});
+export type CreatePaymentStageInput = z.infer<typeof CreatePaymentStageSchema>;
+
+export const UpdateDueDiligenceItemSchema = z.object({
+  status: DueDiligenceStatusSchema,
+  findingsSummary: z.string().max(2000).optional(),
+  evidenceDocumentVersionId: z.string().uuid().optional(),
+  visibilityScope: VisibilityScopeSchema.optional(),
+  visibleToPartyRoles: z.array(PartyRoleSchema).optional(),
+});
+export type UpdateDueDiligenceItemInput = z.infer<
+  typeof UpdateDueDiligenceItemSchema
+>;
+
+export const SubmitPortalIntakeDropSchema = z.object({
+  title: z.string().min(2).max(180),
+  fileName: z.string().min(1).max(255),
+  mimeType: z.string().min(3).max(120),
+  purpose: z.enum(['PAYMENT_RECEIPT', 'SURVEY_PLAN_SUBMISSION', 'KYC_DOCUMENT', 'OTHER']),
+  linkedPaymentStageId: z.string().uuid().optional(),
+  contentBase64: z.string().min(4),
+  notes: z.string().max(1000).optional(),
+});
+export type SubmitPortalIntakeDropInput = z.infer<
+  typeof SubmitPortalIntakeDropSchema
+>;
+
+export const CreateCrossModuleLinkSchema = z.object({
+  targetModule: LegalModuleSchema,
+  linkType: CrossModuleLinkTypeSchema,
+  newMatterTitle: z.string().min(3).max(200),
+  newMatterReferenceCode: z.string().min(3).max(50),
+  carryOverDocumentIds: z.array(z.string().uuid()).default([]),
+});
+export type CreateCrossModuleLinkInput = z.infer<
+  typeof CreateCrossModuleLinkSchema
+>;

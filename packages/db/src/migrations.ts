@@ -1,0 +1,888 @@
+export const LEGALOS_SCHEMA_SQL = `
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- ============================================================================
+-- 1. SESSION CONTEXT & SECURITY DEFINER RLS HELPERS (ZERO RECURSION)
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION app_mode() RETURNS text
+LANGUAGE sql STABLE AS $$
+  SELECT COALESCE(NULLIF(current_setting('app.mode', true), ''), 'NONE');
+$$;
+
+CREATE OR REPLACE FUNCTION app_tenant_id() RETURNS uuid
+LANGUAGE sql STABLE AS $$
+  SELECT NULLIF(current_setting('app.tenant_id', true), '')::uuid;
+$$;
+
+CREATE OR REPLACE FUNCTION app_user_id() RETURNS uuid
+LANGUAGE sql STABLE AS $$
+  SELECT NULLIF(current_setting('app.user_id', true), '')::uuid;
+$$;
+
+-- ============================================================================
+-- 2. GLOBAL IDENTITY & TENANT ENTITLEMENT TABLES
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS users (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email text NOT NULL UNIQUE,
+  full_name text NOT NULL,
+  password_hash text NOT NULL,
+  totp_secret_base32 text,
+  totp_enabled boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS tenants (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  slug text NOT NULL UNIQUE,
+  tenant_type text NOT NULL CHECK (tenant_type IN ('LAW_FIRM', 'BUSINESS')),
+  jurisdiction text NOT NULL DEFAULT 'NG',
+  default_currency text NOT NULL DEFAULT 'NGN',
+  wrapped_dek text NOT NULL,
+  require_mfa_step_up boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS tenant_modules (
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  module text NOT NULL CHECK (module IN ('PROPERTY', 'CONTRACTS', 'COMPLIANCE', 'LITIGATION')),
+  enabled_by_user_id uuid REFERENCES users(id),
+  enabled_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, module)
+);
+
+CREATE TABLE IF NOT EXISTS tenant_members (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  staff_role text NOT NULL CHECK (
+    staff_role IN (
+      'MANAGING_PARTNER',
+      'PARTNER',
+      'LAWYER',
+      'PARALEGAL',
+      'COMPLIANCE_OFFICER',
+      'FINANCE'
+    )
+  ),
+  is_active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  family_id uuid NOT NULL,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tenant_id uuid REFERENCES tenants(id) ON DELETE CASCADE,
+  session_mode text NOT NULL CHECK (session_mode IN ('WORKSPACE', 'PORTAL')),
+  token_hash text NOT NULL UNIQUE,
+  replaced_by_hash text,
+  revoked_at timestamptz,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- 3. CORE MATTER GRAPH & ETHICAL WALLS
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS matters (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  reference_code text NOT NULL,
+  title text NOT NULL,
+  module text NOT NULL CHECK (module IN ('PROPERTY', 'CONTRACTS', 'COMPLIANCE', 'LITIGATION')),
+  status text NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('INTAKE', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'ARCHIVED')),
+  jurisdiction text NOT NULL DEFAULT 'NG',
+  currency text NOT NULL DEFAULT 'NGN',
+  description text,
+  is_restricted boolean NOT NULL DEFAULT false,
+  lead_lawyer_user_id uuid REFERENCES users(id),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, reference_code)
+);
+
+CREATE TABLE IF NOT EXISTS matter_team_members (
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  added_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (matter_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS matter_ethical_walls (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  excluded_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason text NOT NULL,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (matter_id, excluded_user_id)
+);
+
+CREATE TABLE IF NOT EXISTS matter_parties (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  party_role text NOT NULL CHECK (
+    party_role IN (
+      'CLIENT',
+      'BUYER',
+      'SELLER',
+      'AGENT',
+      'SURVEYOR',
+      'EXTERNAL_COUNSEL',
+      'COUNTERPARTY',
+      'REGULATOR'
+    )
+  ),
+  organization_name text,
+  phone_whatsapp text,
+  encrypted_tax_or_reg_id text,
+  portal_access_enabled boolean NOT NULL DEFAULT true,
+  can_submit_quarantined_intake boolean NOT NULL DEFAULT false,
+  invited_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (matter_id, user_id, party_role)
+);
+
+CREATE TABLE IF NOT EXISTS matter_links (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  source_matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  target_matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  link_type text NOT NULL CHECK (
+    link_type IN (
+      'PROPERTY_TO_CONTRACTS',
+      'CONTRACTS_TO_LITIGATION',
+      'CONTRACTS_COMPLIANCE_SYNC',
+      'COMPLIANCE_TO_PROPERTY'
+    )
+  ),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (source_matter_id, target_matter_id, link_type)
+);
+
+-- ============================================================================
+-- 4. WORM DOCUMENT VAULT, AI QUARANTINE & PORTAL INTAKE DROPS
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS documents (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  category text NOT NULL DEFAULT 'OTHER',
+  current_version_no integer NOT NULL DEFAULT 1,
+  visibility_scope text NOT NULL DEFAULT 'INTERNAL_ONLY' CHECK (
+    visibility_scope IN ('INTERNAL_ONLY', 'ALL_PORTAL_PARTIES', 'SELECTED_PARTY_ROLES')
+  ),
+  visible_to_party_roles text[] NOT NULL DEFAULT '{}'::text[],
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS document_versions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE RESTRICT,
+  document_id uuid NOT NULL REFERENCES documents(id) ON DELETE RESTRICT,
+  version_no integer NOT NULL,
+  file_name text NOT NULL,
+  mime_type text NOT NULL,
+  byte_size integer NOT NULL CHECK (byte_size >= 0),
+  sha256_hex char(64) NOT NULL,
+  worm_storage_key text NOT NULL UNIQUE,
+  parent_version_id uuid REFERENCES document_versions(id),
+  uploaded_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (document_id, version_no)
+);
+
+CREATE OR REPLACE FUNCTION prevent_worm_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'WORM_VIOLATION: Preserved original document_versions rows are immutable and cannot be modified or deleted.';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_document_versions_worm ON document_versions;
+CREATE TRIGGER trg_document_versions_worm
+  BEFORE UPDATE OR DELETE ON document_versions
+  FOR EACH ROW EXECUTE FUNCTION prevent_worm_mutation();
+
+CREATE TABLE IF NOT EXISTS ai_extractions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  document_id uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  document_version_id uuid NOT NULL REFERENCES document_versions(id) ON DELETE RESTRICT,
+  provider_name text NOT NULL,
+  zero_retention_verified boolean NOT NULL DEFAULT true,
+  review_status text NOT NULL DEFAULT 'PENDING_REVIEW' CHECK (
+    review_status IN ('PENDING_REVIEW', 'VERIFIED', 'EDITED_AND_VERIFIED', 'REJECTED')
+  ),
+  proposed_classification text NOT NULL,
+  proposed_summary text NOT NULL,
+  proposed_parties jsonb NOT NULL DEFAULT '[]'::jsonb,
+  proposed_dates jsonb NOT NULL DEFAULT '[]'::jsonb,
+  proposed_reference_numbers jsonb NOT NULL DEFAULT '[]'::jsonb,
+  proposed_obligations jsonb NOT NULL DEFAULT '[]'::jsonb,
+  duplicate_of_document_version_id uuid REFERENCES document_versions(id),
+  confidence_score numeric(4,3) NOT NULL DEFAULT 0.850,
+  source_citations jsonb NOT NULL DEFAULT '[]'::jsonb,
+  approved_payload jsonb,
+  reviewed_by_user_id uuid REFERENCES users(id),
+  reviewer_notes text,
+  reviewed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS portal_intake_drops (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  submitted_by_user_id uuid NOT NULL REFERENCES users(id),
+  party_role text NOT NULL,
+  title text NOT NULL,
+  file_name text NOT NULL,
+  mime_type text NOT NULL,
+  byte_size integer NOT NULL,
+  sha256_hex char(64) NOT NULL,
+  quarantine_storage_key text NOT NULL UNIQUE,
+  purpose text NOT NULL CHECK (purpose IN ('PAYMENT_RECEIPT', 'SURVEY_PLAN_SUBMISSION', 'KYC_DOCUMENT', 'OTHER')),
+  linked_payment_stage_id uuid,
+  notes text,
+  status text NOT NULL DEFAULT 'QUARANTINED_PENDING_REVIEW' CHECK (
+    status IN ('QUARANTINED_PENDING_REVIEW', 'PROMOTED_TO_VAULT', 'REJECTED')
+  ),
+  promoted_document_version_id uuid REFERENCES document_versions(id),
+  reviewed_by_user_id uuid REFERENCES users(id),
+  reviewed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- 5. TASKS, OBLIGATIONS, MILESTONES & TIMELINE
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  assignee_user_id uuid REFERENCES users(id),
+  status text NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'IN_PROGRESS', 'AWAITING_APPROVAL', 'COMPLETED')),
+  due_date timestamptz,
+  requires_partner_approval boolean NOT NULL DEFAULT false,
+  approved_by_user_id uuid REFERENCES users(id),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS obligations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  source_ai_extraction_id uuid REFERENCES ai_extractions(id),
+  title text NOT NULL,
+  obligation_type text NOT NULL CHECK (
+    obligation_type IN ('FILING', 'RENEWAL', 'PAYMENT_TERM', 'DELIVERABLE', 'CONSENT_EXPIRY', 'HEARING_DATE')
+  ),
+  due_date timestamptz NOT NULL,
+  status text NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'FULFILLED', 'OVERDUE', 'CANCELLED')),
+  reminder_channels text[] NOT NULL DEFAULT ARRAY['EMAIL']::text[],
+  evidence_document_version_id uuid REFERENCES document_versions(id),
+  verified_human_origin boolean NOT NULL DEFAULT true CHECK (verified_human_origin = true),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS milestones (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  description text,
+  sequence_order integer NOT NULL,
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'IN_PROGRESS', 'VERIFIED')),
+  due_date timestamptz,
+  evidence_document_version_id uuid REFERENCES document_versions(id),
+  verification_notes text,
+  verified_by_user_id uuid REFERENCES users(id),
+  verified_at timestamptz,
+  visibility_scope text NOT NULL DEFAULT 'ALL_PORTAL_PARTIES' CHECK (
+    visibility_scope IN ('INTERNAL_ONLY', 'ALL_PORTAL_PARTIES', 'SELECTED_PARTY_ROLES')
+  ),
+  visible_to_party_roles text[] NOT NULL DEFAULT ARRAY['CLIENT', 'BUYER', 'SELLER']::text[],
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS timeline_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  event_type text NOT NULL,
+  summary text NOT NULL,
+  actor_label text NOT NULL,
+  visibility_scope text NOT NULL DEFAULT 'INTERNAL_ONLY' CHECK (
+    visibility_scope IN ('INTERNAL_ONLY', 'ALL_PORTAL_PARTIES', 'SELECTED_PARTY_ROLES')
+  ),
+  visible_to_party_roles text[] NOT NULL DEFAULT '{}'::text[],
+  occurred_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- 6. MODULE 1: LEGALOS PROPERTY (CONVEYANCING, DUE DILIGENCE & PAYMENT STAGING)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS property_transactions (
+  matter_id uuid PRIMARY KEY REFERENCES matters(id) ON DELETE CASCADE,
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  property_address text NOT NULL,
+  title_type text NOT NULL,
+  title_reference_number text,
+  survey_plan_number text,
+  local_government_area text,
+  state_or_region text NOT NULL DEFAULT 'Lagos',
+  agreed_purchase_price_minor bigint NOT NULL DEFAULT 0,
+  currency text NOT NULL DEFAULT 'NGN',
+  visibility_scope text NOT NULL DEFAULT 'ALL_PORTAL_PARTIES',
+  visible_to_party_roles text[] NOT NULL DEFAULT ARRAY['CLIENT', 'BUYER', 'SELLER', 'AGENT', 'SURVEYOR']::text[],
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS due_diligence_items (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  code text NOT NULL,
+  title text NOT NULL,
+  category text NOT NULL CHECK (
+    category IN (
+      'TITLE_VERIFICATION',
+      'OFFICIAL_SEARCH',
+      'SURVEY_CHARTING',
+      'GOVERNMENT_CONSENT',
+      'CORPORATE_DUE_DILIGENCE',
+      'EXECUTION_AND_PERFECTION'
+    )
+  ),
+  authority_or_registry text NOT NULL,
+  requires_evidence_document boolean NOT NULL DEFAULT true,
+  status text NOT NULL DEFAULT 'PENDING' CHECK (
+    status IN ('PENDING', 'IN_PROGRESS', 'ISSUE_FLAGGED', 'VERIFIED', 'WAIVED')
+  ),
+  findings_summary text,
+  evidence_document_version_id uuid REFERENCES document_versions(id),
+  verified_by_user_id uuid REFERENCES users(id),
+  verified_at timestamptz,
+  visibility_scope text NOT NULL DEFAULT 'SELECTED_PARTY_ROLES' CHECK (
+    visibility_scope IN ('INTERNAL_ONLY', 'ALL_PORTAL_PARTIES', 'SELECTED_PARTY_ROLES')
+  ),
+  visible_to_party_roles text[] NOT NULL DEFAULT ARRAY['CLIENT', 'BUYER']::text[],
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS payment_stages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  stage_name text NOT NULL,
+  sequence_order integer NOT NULL,
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  currency text NOT NULL DEFAULT 'NGN',
+  beneficiary_label text NOT NULL,
+  encrypted_escrow_instructions text,
+  prerequisite_milestone_ids uuid[] NOT NULL DEFAULT '{}'::uuid[],
+  status text NOT NULL DEFAULT 'LOCKED_PENDING_MILESTONES' CHECK (
+    status IN ('LOCKED_PENDING_MILESTONES', 'READY_FOR_PAYMENT', 'PROOF_SUBMITTED', 'LAWYER_VERIFIED')
+  ),
+  receipt_document_version_id uuid REFERENCES document_versions(id),
+  verified_by_user_id uuid REFERENCES users(id),
+  verified_at timestamptz,
+  visibility_scope text NOT NULL DEFAULT 'SELECTED_PARTY_ROLES' CHECK (
+    visibility_scope IN ('INTERNAL_ONLY', 'ALL_PORTAL_PARTIES', 'SELECTED_PARTY_ROLES')
+  ),
+  visible_to_party_roles text[] NOT NULL DEFAULT ARRAY['CLIENT', 'BUYER', 'SELLER']::text[],
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- 7. TAMPER-EVIDENT HASH-CHAINED AUDIT LEDGER
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS audit_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  seq_no bigint NOT NULL,
+  prev_hash char(64) NOT NULL,
+  entry_hash char(64) NOT NULL,
+  matter_id uuid REFERENCES matters(id) ON DELETE RESTRICT,
+  actor_user_id uuid REFERENCES users(id),
+  actor_mode text NOT NULL CHECK (actor_mode IN ('WORKSPACE', 'PORTAL', 'SYSTEM')),
+  action text NOT NULL,
+  entity_type text NOT NULL,
+  entity_id text NOT NULL,
+  evidence_sha256 char(64),
+  canonical_payload_json text NOT NULL,
+  occurred_at timestamptz NOT NULL,
+  UNIQUE (tenant_id, seq_no)
+);
+
+CREATE OR REPLACE FUNCTION acquire_audit_chain_head(p_tenant_id uuid)
+RETURNS TABLE(prev_seq bigint, prev_hash text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_seq bigint;
+  v_hash text;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('audit:' || p_tenant_id::text));
+  SELECT ae.seq_no, ae.entry_hash
+    INTO v_seq, v_hash
+    FROM audit_events ae
+   WHERE ae.tenant_id = p_tenant_id
+   ORDER BY ae.seq_no DESC
+   LIMIT 1;
+  RETURN QUERY SELECT COALESCE(v_seq, 0::bigint), COALESCE(v_hash, repeat('0', 64));
+END;
+$$;
+
+-- ============================================================================
+-- 8. SECURITY DEFINER ACCESS PREDICATES & POSTGRESQL ROW-LEVEL SECURITY (RLS)
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION can_workspace_read_matter_row(
+  p_tenant_id uuid,
+  p_matter_id uuid,
+  p_is_restricted boolean,
+  p_created_by_user_id uuid
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_user_id uuid := app_user_id();
+  v_staff_role text;
+BEGIN
+  IF app_mode() <> 'WORKSPACE' OR p_tenant_id <> app_tenant_id() OR v_user_id IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT tm.staff_role INTO v_staff_role
+  FROM tenant_members tm
+  WHERE tm.tenant_id = p_tenant_id AND tm.user_id = v_user_id AND tm.is_active = true;
+
+  IF v_staff_role IS NULL THEN
+    RETURN false;
+  END IF;
+
+  -- Ethical wall is an absolute conflict-of-interest barrier (even for Partners)
+  IF EXISTS (
+    SELECT 1 FROM matter_ethical_walls ew
+    WHERE ew.matter_id = p_matter_id AND ew.excluded_user_id = v_user_id
+  ) THEN
+    RETURN false;
+  END IF;
+
+  IF p_is_restricted = true THEN
+    IF v_staff_role = 'MANAGING_PARTNER' OR p_created_by_user_id = v_user_id THEN
+      RETURN true;
+    END IF;
+    RETURN EXISTS (
+      SELECT 1 FROM matter_team_members mtm
+      WHERE mtm.matter_id = p_matter_id AND mtm.user_id = v_user_id
+    );
+  END IF;
+
+  RETURN true;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION can_workspace_access_matter(p_tenant_id uuid, p_matter_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_is_restricted boolean;
+  v_created_by uuid;
+BEGIN
+  IF app_mode() <> 'WORKSPACE' OR p_tenant_id <> app_tenant_id() OR app_user_id() IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT m.is_restricted, m.created_by_user_id
+    INTO v_is_restricted, v_created_by
+    FROM matters m
+   WHERE m.id = p_matter_id AND m.tenant_id = p_tenant_id;
+
+  IF v_is_restricted IS NULL THEN
+    RETURN false;
+  END IF;
+
+  RETURN can_workspace_read_matter_row(p_tenant_id, p_matter_id, v_is_restricted, v_created_by);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION can_portal_access_matter(p_matter_id uuid)
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT app_mode() = 'PORTAL'
+    AND app_user_id() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM matter_parties mp
+      WHERE mp.matter_id = p_matter_id
+        AND mp.user_id = app_user_id()
+        AND mp.portal_access_enabled = true
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION can_portal_view_item(
+  p_matter_id uuid,
+  p_visibility_scope text,
+  p_allowed_roles text[]
+)
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT app_mode() = 'PORTAL'
+    AND app_user_id() IS NOT NULL
+    AND p_visibility_scope <> 'INTERNAL_ONLY'
+    AND EXISTS (
+      SELECT 1 FROM matter_parties mp
+      WHERE mp.matter_id = p_matter_id
+        AND mp.user_id = app_user_id()
+        AND mp.portal_access_enabled = true
+        AND (
+          p_visibility_scope = 'ALL_PORTAL_PARTIES'
+          OR mp.party_role = ANY(p_allowed_roles)
+        )
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION can_portal_view_document_version(p_document_id uuid)
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM documents d
+    WHERE d.id = p_document_id
+      AND can_portal_view_item(d.matter_id, d.visibility_scope, d.visible_to_party_roles)
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION can_portal_submit_intake(p_matter_id uuid)
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT app_mode() = 'PORTAL'
+    AND app_user_id() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM matter_parties mp
+      WHERE mp.matter_id = p_matter_id
+        AND mp.user_id = app_user_id()
+        AND mp.portal_access_enabled = true
+        AND mp.can_submit_quarantined_intake = true
+    );
+$$;
+
+-- Enable & Force RLS across every Matter/Tenant domain table
+ALTER TABLE matters ENABLE ROW LEVEL SECURITY;
+ALTER TABLE matters FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE matter_team_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE matter_team_members FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE matter_ethical_walls ENABLE ROW LEVEL SECURITY;
+ALTER TABLE matter_ethical_walls FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE matter_parties ENABLE ROW LEVEL SECURITY;
+ALTER TABLE matter_parties FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE matter_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE matter_links FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE documents FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE document_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE document_versions FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE ai_extractions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ai_extractions FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE portal_intake_drops ENABLE ROW LEVEL SECURITY;
+ALTER TABLE portal_intake_drops FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE obligations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE obligations FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE milestones ENABLE ROW LEVEL SECURITY;
+ALTER TABLE milestones FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE timeline_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE timeline_events FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE property_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE property_transactions FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE due_diligence_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE due_diligence_items FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE payment_stages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE payment_stages FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_events FORCE ROW LEVEL SECURITY;
+
+-- Drop & recreate policies idempotently
+DROP POLICY IF EXISTS matters_workspace_select ON matters;
+CREATE POLICY matters_workspace_select ON matters
+  FOR SELECT USING (
+    can_workspace_read_matter_row(tenant_id, id, is_restricted, created_by_user_id)
+    OR can_portal_access_matter(id)
+  );
+
+DROP POLICY IF EXISTS matters_workspace_insert ON matters;
+CREATE POLICY matters_workspace_insert ON matters
+  FOR INSERT WITH CHECK (
+    app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id()
+  );
+
+DROP POLICY IF EXISTS matters_workspace_update ON matters;
+CREATE POLICY matters_workspace_update ON matters
+  FOR UPDATE USING (can_workspace_read_matter_row(tenant_id, id, is_restricted, created_by_user_id))
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+DROP POLICY IF EXISTS matter_team_workspace_all ON matter_team_members;
+CREATE POLICY matter_team_workspace_all ON matter_team_members
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+DROP POLICY IF EXISTS ethical_walls_workspace_all ON matter_ethical_walls;
+CREATE POLICY ethical_walls_workspace_all ON matter_ethical_walls
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+DROP POLICY IF EXISTS matter_parties_select ON matter_parties;
+CREATE POLICY matter_parties_select ON matter_parties
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'PORTAL' AND user_id = app_user_id() AND portal_access_enabled = true)
+  );
+
+DROP POLICY IF EXISTS matter_parties_write ON matter_parties;
+CREATE POLICY matter_parties_write ON matter_parties
+  FOR INSERT WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS matter_parties_update ON matter_parties;
+CREATE POLICY matter_parties_update ON matter_parties
+  FOR UPDATE USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS matter_links_workspace_all ON matter_links;
+CREATE POLICY matter_links_workspace_all ON matter_links
+  FOR ALL USING (can_workspace_access_matter(tenant_id, source_matter_id))
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+DROP POLICY IF EXISTS documents_select ON documents;
+CREATE POLICY documents_select ON documents
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR can_portal_view_item(matter_id, visibility_scope, visible_to_party_roles)
+  );
+
+DROP POLICY IF EXISTS documents_write ON documents;
+CREATE POLICY documents_write ON documents
+  FOR INSERT WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS documents_update ON documents;
+CREATE POLICY documents_update ON documents
+  FOR UPDATE USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS document_versions_select ON document_versions;
+CREATE POLICY document_versions_select ON document_versions
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR can_portal_view_document_version(document_id)
+  );
+
+DROP POLICY IF EXISTS document_versions_insert ON document_versions;
+CREATE POLICY document_versions_insert ON document_versions
+  FOR INSERT WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS ai_extractions_workspace_only ON ai_extractions;
+CREATE POLICY ai_extractions_workspace_only ON ai_extractions
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS portal_intake_select ON portal_intake_drops;
+CREATE POLICY portal_intake_select ON portal_intake_drops
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'PORTAL' AND submitted_by_user_id = app_user_id())
+  );
+
+DROP POLICY IF EXISTS portal_intake_insert ON portal_intake_drops;
+CREATE POLICY portal_intake_insert ON portal_intake_drops
+  FOR INSERT WITH CHECK (
+    (app_mode() = 'PORTAL' AND submitted_by_user_id = app_user_id() AND can_portal_submit_intake(matter_id))
+    OR can_workspace_access_matter(tenant_id, matter_id)
+  );
+
+DROP POLICY IF EXISTS portal_intake_update ON portal_intake_drops;
+CREATE POLICY portal_intake_update ON portal_intake_drops
+  FOR UPDATE USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS tasks_workspace_only ON tasks;
+CREATE POLICY tasks_workspace_only ON tasks
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS obligations_workspace_only ON obligations;
+CREATE POLICY obligations_workspace_only ON obligations
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS milestones_select ON milestones;
+CREATE POLICY milestones_select ON milestones
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR can_portal_view_item(matter_id, visibility_scope, visible_to_party_roles)
+  );
+
+DROP POLICY IF EXISTS milestones_write ON milestones;
+CREATE POLICY milestones_write ON milestones
+  FOR INSERT WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS milestones_update ON milestones;
+CREATE POLICY milestones_update ON milestones
+  FOR UPDATE USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS timeline_select ON timeline_events;
+CREATE POLICY timeline_select ON timeline_events
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR can_portal_view_item(matter_id, visibility_scope, visible_to_party_roles)
+  );
+
+DROP POLICY IF EXISTS timeline_insert ON timeline_events;
+CREATE POLICY timeline_insert ON timeline_events
+  FOR INSERT WITH CHECK (
+    (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+    OR (app_mode() = 'PORTAL' AND can_portal_access_matter(matter_id))
+  );
+
+DROP POLICY IF EXISTS property_tx_select ON property_transactions;
+CREATE POLICY property_tx_select ON property_transactions
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR can_portal_view_item(matter_id, visibility_scope, visible_to_party_roles)
+  );
+
+DROP POLICY IF EXISTS property_tx_write ON property_transactions;
+CREATE POLICY property_tx_write ON property_transactions
+  FOR INSERT WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS property_tx_update ON property_transactions;
+CREATE POLICY property_tx_update ON property_transactions
+  FOR UPDATE USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS due_diligence_select ON due_diligence_items;
+CREATE POLICY due_diligence_select ON due_diligence_items
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR can_portal_view_item(matter_id, visibility_scope, visible_to_party_roles)
+  );
+
+DROP POLICY IF EXISTS due_diligence_write ON due_diligence_items;
+CREATE POLICY due_diligence_write ON due_diligence_items
+  FOR INSERT WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS due_diligence_update ON due_diligence_items;
+CREATE POLICY due_diligence_update ON due_diligence_items
+  FOR UPDATE USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS payment_stages_select ON payment_stages;
+CREATE POLICY payment_stages_select ON payment_stages
+  FOR SELECT USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR can_portal_view_item(matter_id, visibility_scope, visible_to_party_roles)
+  );
+
+DROP POLICY IF EXISTS payment_stages_write ON payment_stages;
+CREATE POLICY payment_stages_write ON payment_stages
+  FOR INSERT WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS payment_stages_update ON payment_stages;
+CREATE POLICY payment_stages_update ON payment_stages
+  FOR UPDATE USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+DROP POLICY IF EXISTS audit_events_select ON audit_events;
+CREATE POLICY audit_events_select ON audit_events
+  FOR SELECT USING (
+    app_mode() IN ('WORKSPACE', 'BOOTSTRAP') AND tenant_id = app_tenant_id()
+  );
+
+DROP POLICY IF EXISTS audit_events_insert ON audit_events;
+CREATE POLICY audit_events_insert ON audit_events
+  FOR INSERT WITH CHECK (
+    (app_mode() IN ('WORKSPACE', 'BOOTSTRAP') AND tenant_id = app_tenant_id())
+    OR (app_mode() = 'PORTAL' AND matter_id IS NOT NULL AND can_portal_access_matter(matter_id))
+  );
+`;
+
+export const LEGALOS_APP_ROLE_GRANTS_SQL = `
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'legalos_app') THEN
+    CREATE ROLE legalos_app LOGIN PASSWORD 'legalos_dev_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+  END IF;
+END
+$$;
+
+GRANT USAGE ON SCHEMA public TO legalos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO legalos_app;
+-- WORM & Audit Ledger privilege hardening: app role CANNOT update or delete audit events or document versions
+REVOKE UPDATE, DELETE ON audit_events FROM legalos_app;
+REVOKE UPDATE, DELETE ON document_versions FROM legalos_app;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
+`;

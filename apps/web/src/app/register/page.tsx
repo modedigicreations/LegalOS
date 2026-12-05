@@ -123,6 +123,10 @@ export default function RegisterPage() {
           checked={stepUp}
           onChange={setStepUp}
         />
+        <p className="consent">
+          By creating a workspace you agree to the <Link href="/terms">Terms of use</Link> and confirm you have read the{' '}
+          <Link href="/privacy">Privacy policy</Link>.
+        </p>
         <button type="submit" className="btn" disabled={busy || modules.length === 0} style={{ inlineSize: '100%' }}>
           {busy ? 'Creating…' : 'Create workspace'}
         </button>

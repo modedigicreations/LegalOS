@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { LandingNav } from '@/components/landing/LandingNav';
+import { SiteFooter, SiteHeader } from '@/components/landing/SiteChrome';
 
 export const metadata: Metadata = {
   title: 'LegalOS — matters, deadlines and documents for Nigerian legal teams',
@@ -79,19 +79,7 @@ const SECURITY = [
 export default function LandingPage() {
   return (
     <>
-      <header className="lp-header">
-        <div className="lp-inner lp-header-row">
-          <Link href="/" className="lp-brand" aria-label="LegalOS home">
-            <span className="lp-mark" aria-hidden="true">
-              L
-            </span>
-            LegalOS
-          </Link>
-          <nav aria-label="Account" className="lp-actions">
-            <LandingNav />
-          </nav>
-        </div>
-      </header>
+      <SiteHeader />
 
       <main id="main">
         <section className="lp-hero" aria-labelledby="hero-title">
@@ -235,16 +223,7 @@ export default function LandingPage() {
         </section>
       </main>
 
-      <footer className="lp-footer">
-        <div className="lp-inner lp-footer-row">
-          <span>© {new Date().getFullYear()} LegalOS</span>
-          <nav aria-label="Footer">
-            <Link href="/login">Sign in</Link>
-            <Link href="/login?mode=portal">Client portal</Link>
-            <Link href="/register">Create workspace</Link>
-          </nav>
-        </div>
-      </footer>
+      <SiteFooter />
     </>
   );
 }

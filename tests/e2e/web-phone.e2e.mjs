@@ -138,6 +138,20 @@ try {
   check('landing page renders', true);
   await shot('00-landing');
   await noOverflow('landing');
+  check(
+    'footer credits MODE Digital Creations',
+    (await page.locator('footer').getByText('LegalOS: A product of MODE Digital Creations Limited', { exact: true }).count()) === 1,
+  );
+  for (const [link, heading, name] of [
+    ['Privacy policy', 'Privacy policy', '00b-privacy'],
+    ['Terms of use', 'Terms of use', '00c-terms'],
+  ]) {
+    await page.locator('footer').getByRole('link', { name: link }).click();
+    await page.getByRole('heading', { level: 1, name: heading }).waitFor();
+    await shot(name);
+    await noOverflow(link);
+    await page.goto(`${WEB}/`);
+  }
   await page.getByRole('navigation', { name: 'Account' }).getByRole('link', { name: 'Sign in' }).click();
   await page.waitForURL(/\/login/);
   await shot('01-login');

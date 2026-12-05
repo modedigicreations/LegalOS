@@ -40,6 +40,12 @@ export async function hashPassword(password: string): Promise<string> {
   return `scrypt$N=16384,r=8,p=1$${salt}$${derived.toString('base64url')}`;
 }
 
+// Precomputed dummy scrypt hash used to equalize response timing when an email is unknown
+const DUMMY_SCRYPT_SALT = 'AAAAAAAAAAAAAAAAAAAAAA';
+const DUMMY_SCRYPT_DERIVED =
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+export const DUMMY_PASSWORD_HASH = `scrypt$N=16384,r=8,p=1$${DUMMY_SCRYPT_SALT}$${DUMMY_SCRYPT_DERIVED}`;
+
 export async function verifyPassword(
   password: string,
   storedHash: string,
@@ -134,6 +140,24 @@ export function unwrapTenantDek(
 ): Buffer {
   const kek = parseMasterKek(masterKekHex);
   return aes256GcmDecrypt(kek, wrappedDek, `legalos:tenant-dek:${tenantId}`);
+}
+
+export function encryptRootSecret(
+  masterKekHex: string,
+  plaintext: string,
+  aadContext: string,
+): string {
+  const kek = parseMasterKek(masterKekHex);
+  return aes256GcmEncrypt(kek, Buffer.from(plaintext, 'utf8'), aadContext);
+}
+
+export function decryptRootSecret(
+  masterKekHex: string,
+  envelope: string,
+  aadContext: string,
+): string {
+  const kek = parseMasterKek(masterKekHex);
+  return aes256GcmDecrypt(kek, envelope, aadContext).toString('utf8');
 }
 
 export interface SensitiveFieldContext {
@@ -394,26 +418,46 @@ export function generateTotpCode(
   return String(binary % 1_000_000).padStart(6, '0');
 }
 
-export function verifyTotpCode(
+export function verifyTotpCodeWithStep(
   secretBase32: string,
   candidateCode: string,
   timestampMs = Date.now(),
   windowSteps = 1,
-): boolean {
-  if (!/^\d{6}$/.test(candidateCode)) return false;
+  stepSeconds = 30,
+): { valid: boolean; matchedStep: number | null } {
+  if (!/^\d{6}$/.test(candidateCode)) {
+    return { valid: false, matchedStep: null };
+  }
   const candidateBuf = Buffer.from(candidateCode, 'utf8');
+  const baseCounter = Math.floor(timestampMs / 1000 / stepSeconds);
   for (let delta = -windowSteps; delta <= windowSteps; delta += 1) {
+    const step = baseCounter + delta;
     const expected = generateTotpCode(
       secretBase32,
-      timestampMs + delta * 30_000,
+      step * stepSeconds * 1000,
+      stepSeconds,
     );
     const expectedBuf = Buffer.from(expected, 'utf8');
     if (
       candidateBuf.length === expectedBuf.length &&
       timingSafeEqual(candidateBuf, expectedBuf)
     ) {
-      return true;
+      return { valid: true, matchedStep: step };
     }
   }
-  return false;
+  return { valid: false, matchedStep: null };
+}
+
+export function verifyTotpCode(
+  secretBase32: string,
+  candidateCode: string,
+  timestampMs = Date.now(),
+  windowSteps = 1,
+): boolean {
+  return verifyTotpCodeWithStep(
+    secretBase32,
+    candidateCode,
+    timestampMs,
+    windowSteps,
+  ).valid;
 }

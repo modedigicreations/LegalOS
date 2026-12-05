@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   ForbiddenException,
   Get,
@@ -8,10 +9,12 @@ import {
   Module,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { validateSafeDocumentPayload } from '@legalos/adapters';
 import {
@@ -20,6 +23,7 @@ import {
   CreateMatterSchema,
   CreateMilestoneSchema,
   CreatePaymentStageSchema,
+  DocumentCategorySchema,
   EthicalWallRuleSchema,
   LEGALOS_NON_RELIANCE_DISCLAIMER,
   NIGERIA_CONVEYANCING_PACK,
@@ -30,11 +34,16 @@ import {
   VerifyMilestoneSchema,
   VisibilityScopeSchema,
   computePaymentStageGate,
+  hasStaffPermission,
   isAiExtractionHumanVerified,
   type MilestoneStatus,
   type PaymentStageStatus,
 } from '@legalos/contracts';
-import { generateTotpSecret, hashPassword } from '@legalos/crypto';
+import {
+  generateOpaqueToken,
+  generateTotpSecret,
+  hashPassword,
+} from '@legalos/crypto';
 import { withWorkspaceContext } from '@legalos/db';
 import {
   AuditLedgerService,
@@ -62,14 +71,17 @@ const VerifyPaymentStageSchema = z.object({
 const CreateTaskSchema = z.object({
   title: z.string().min(2).max(200),
   assigneeUserId: z.string().uuid().optional(),
-  dueDateIso: z.string().optional(),
+  dueDateIso: z
+    .string()
+    .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid ISO timestamp')
+    .optional(),
   requiresPartnerApproval: z.boolean().default(false),
 });
 
 const ReviewPortalIntakeSchema = z.object({
   decision: z.enum(['PROMOTED_TO_VAULT', 'REJECTED']),
-  category: z.string().default('PAYMENT_RECEIPT'),
-  visibilityScope: VisibilityScopeSchema.default('SELECTED_PARTY_ROLES'),
+  category: DocumentCategorySchema.default('PAYMENT_RECEIPT'),
+  visibilityScope: VisibilityScopeSchema.default('INTERNAL_ONLY'),
   visibleToPartyRoles: z
     .array(PartyRoleSchema)
     .default(['CLIENT', 'BUYER', 'SELLER']),
@@ -108,6 +120,22 @@ export class MattersService {
     }
   }
 
+  private async assertActiveTenantMember(
+    client: PoolClient,
+    tenantId: string,
+    targetUserId: string,
+  ): Promise<void> {
+    const res = await client.query(
+      'SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
+      [tenantId, targetUserId],
+    );
+    if (res.rows.length === 0) {
+      throw new BadRequestException(
+        'TARGET_NOT_TENANT_MEMBER: Specified user is not an active staff member of this workspace.',
+      );
+    }
+  }
+
   async createMatter(actor: WorkspaceClaims, rawBody: unknown) {
     const parsed = CreateMatterSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -120,6 +148,16 @@ export class MattersService {
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
       async (client) => {
+        const dupRef = await client.query(
+          'SELECT 1 FROM matters WHERE tenant_id = $1 AND reference_code = $2',
+          [actor.tenantId, input.referenceCode],
+        );
+        if (dupRef.rows.length > 0) {
+          throw new ConflictException(
+            `DUPLICATE_MATTER_REFERENCE: Reference code "${input.referenceCode}" already exists in this workspace.`,
+          );
+        }
+
         const matterRes = await client.query<{ id: string }>(
           `INSERT INTO matters (
             tenant_id, reference_code, title, module, jurisdiction, currency,
@@ -491,6 +529,12 @@ export class MattersService {
           throw new NotFoundException('Matter not found.');
         }
 
+        await this.assertActiveTenantMember(
+          client,
+          actor.tenantId,
+          parsed.data.excludedUserId,
+        );
+
         const res = await client.query<{ id: string }>(
           `INSERT INTO matter_ethical_walls (
             tenant_id, matter_id, excluded_user_id, reason, created_by_user_id
@@ -545,6 +589,12 @@ export class MattersService {
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
       async (client) => {
+        await this.assertActiveTenantMember(
+          client,
+          actor.tenantId,
+          parsed.data.userId,
+        );
+
         const wallCheck = await client.query(
           'SELECT 1 FROM matter_ethical_walls WHERE matter_id = $1 AND excluded_user_id = $2',
           [matterId, parsed.data.userId],
@@ -600,18 +650,25 @@ export class MattersService {
         })
       : null;
 
-    const rawInitialPassword =
-      typeof (rawBody as Record<string, unknown>)?.portalInitialPassword ===
-      'string'
-        ? String((rawBody as Record<string, unknown>).portalInitialPassword)
-        : 'PortalSecurePass!2026';
-    const defaultPwdHash = await hashPassword(rawInitialPassword);
-    const defaultTotp = generateTotpSecret();
+    const generatedTempPassword = input.portalInitialPassword
+      ? null
+      : generateOpaqueToken(24);
+    const effectiveInitialPassword =
+      input.portalInitialPassword ?? generatedTempPassword!;
+    const defaultPwdHash = await hashPassword(effectiveInitialPassword);
 
     return withWorkspaceContext(
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
       async (client) => {
+        const matterCheck = await client.query(
+          'SELECT id FROM matters WHERE id = $1',
+          [matterId],
+        );
+        if (matterCheck.rows.length === 0) {
+          throw new NotFoundException('Matter not found or access denied.');
+        }
+
         // Unified Client Identity: reuse existing global user if already registered across another firm!
         const existingUser = await client.query<{ id: string }>(
           'SELECT id FROM users WHERE email = $1',
@@ -624,13 +681,17 @@ export class MattersService {
           partyUserId = existingUser.rows[0].id;
           reusedUnifiedIdentity = true;
         } else {
-          const newUser = await client.query<{ id: string }>(
-            `INSERT INTO users (email, full_name, password_hash, totp_secret_base32, totp_enabled)
-             VALUES ($1,$2,$3,$4,false)
-             RETURNING id`,
-            [email, input.fullName, defaultPwdHash, defaultTotp],
+          partyUserId = randomUUID();
+          const defaultTotp = generateTotpSecret();
+          const encryptedTotp = this.crypto.encryptUserTotpSecret(
+            partyUserId,
+            defaultTotp,
           );
-          partyUserId = newUser.rows[0]!.id;
+          await client.query(
+            `INSERT INTO users (id, email, full_name, password_hash, totp_secret_encrypted, totp_enabled)
+             VALUES ($1,$2,$3,$4,$5,false)`,
+            [partyUserId, email, input.fullName, defaultPwdHash, encryptedTotp],
+          );
         }
 
         const mpRes = await client.query<{ id: string }>(
@@ -682,6 +743,9 @@ export class MattersService {
           email,
           partyRole: input.partyRole,
           reusedUnifiedIdentity,
+          generatedPortalTemporaryPassword: reusedUnifiedIdentity
+            ? null
+            : generatedTempPassword,
         };
       },
     );
@@ -1026,12 +1090,17 @@ export class MattersService {
             obligationType: string;
           }>;
         }>(
-          'SELECT * FROM ai_extractions WHERE id = $1 AND matter_id = $2',
+          'SELECT * FROM ai_extractions WHERE id = $1 AND matter_id = $2 FOR UPDATE',
           [extractionId, matterId],
         );
         const aiRow = aiRes.rows[0];
         if (!aiRow) {
           throw new NotFoundException('AI extraction record not found.');
+        }
+        if (aiRow.review_status !== 'PENDING_REVIEW') {
+          throw new ConflictException(
+            `AI_EXTRACTION_ALREADY_REVIEWED: Extraction has already been finalized as ${aiRow.review_status}.`,
+          );
         }
 
         const verHashRes = await client.query<{ sha256_hex: string }>(
@@ -1278,6 +1347,14 @@ export class MattersService {
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
       async (client) => {
+        const matterCheck = await client.query(
+          'SELECT id FROM matters WHERE id = $1',
+          [matterId],
+        );
+        if (matterCheck.rows.length === 0) {
+          throw new NotFoundException('Matter not found or access denied.');
+        }
+
         const res = await client.query<{ id: string }>(
           `INSERT INTO milestones (
             tenant_id, matter_id, title, description, sequence_order,
@@ -1610,6 +1687,15 @@ export class MattersService {
     }
     const input = parsed.data;
 
+    if (
+      input.visibilityScope !== 'INTERNAL_ONLY' &&
+      !hasStaffPermission(actor.staffRole, 'party_visibility:grant')
+    ) {
+      throw new ForbiddenException(
+        'Role lacks party_visibility:grant permission to expose promoted intake documents externally.',
+      );
+    }
+
     return withWorkspaceContext(
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
@@ -1624,7 +1710,7 @@ export class MattersService {
           linked_payment_stage_id: string | null;
           status: string;
         }>(
-          'SELECT * FROM portal_intake_drops WHERE id = $1 AND matter_id = $2',
+          'SELECT * FROM portal_intake_drops WHERE id = $1 AND matter_id = $2 FOR UPDATE',
           [dropId, matterId],
         );
         const drop = dropRes.rows[0];
@@ -1706,6 +1792,38 @@ export class MattersService {
           ],
         );
 
+        // Enqueue promoted external document into quarantined AI review bench as well
+        const aiProposal = this.infra.aiAnalyzer.analyzeDocument({
+          title: drop.title,
+          fileName: drop.file_name,
+          extractedText:
+            drop.mime_type === 'text/plain' ? bytes.toString('utf8') : '',
+        });
+        await client.query(
+          `INSERT INTO ai_extractions (
+            tenant_id, matter_id, document_id, document_version_id,
+            provider_name, zero_retention_verified, review_status,
+            proposed_classification, proposed_summary, proposed_parties,
+            proposed_dates, proposed_reference_numbers, proposed_obligations,
+            confidence_score, source_citations
+          ) VALUES ($1,$2,$3,$4,$5,true,'PENDING_REVIEW',$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13::jsonb)`,
+          [
+            actor.tenantId,
+            matterId,
+            docId,
+            versionId,
+            aiProposal.providerName,
+            aiProposal.proposedClassification,
+            aiProposal.proposedSummary,
+            JSON.stringify(aiProposal.proposedParties),
+            JSON.stringify(aiProposal.proposedDates),
+            JSON.stringify(aiProposal.proposedReferenceNumbers),
+            JSON.stringify(aiProposal.proposedObligations),
+            aiProposal.confidenceScore,
+            JSON.stringify(aiProposal.sourceCitations),
+          ],
+        );
+
         await client.query(
           `UPDATE portal_intake_drops
            SET status = 'PROMOTED_TO_VAULT',
@@ -1763,6 +1881,22 @@ export class MattersService {
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
       async (client) => {
+        const matterCheck = await client.query(
+          'SELECT id FROM matters WHERE id = $1',
+          [matterId],
+        );
+        if (matterCheck.rows.length === 0) {
+          throw new NotFoundException('Matter not found or access denied.');
+        }
+
+        if (input.assigneeUserId) {
+          await this.assertActiveTenantMember(
+            client,
+            actor.tenantId,
+            input.assigneeUserId,
+          );
+        }
+
         const res = await client.query<{ id: string }>(
           `INSERT INTO tasks (
             tenant_id, matter_id, title, assignee_user_id, due_date,
@@ -1796,6 +1930,8 @@ export class MattersService {
     const input = parsed.data;
     await this.assertModuleEntitled(actor.tenantId, input.targetModule);
 
+    const wrappedDek = await this.getTenantWrappedDek(actor.tenantId);
+
     return withWorkspaceContext(
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
@@ -1808,6 +1944,16 @@ export class MattersService {
         ]);
         if (!srcRes.rows[0]) {
           throw new NotFoundException('Source matter not found.');
+        }
+
+        const dupRef = await client.query(
+          'SELECT 1 FROM matters WHERE tenant_id = $1 AND reference_code = $2',
+          [actor.tenantId, input.newMatterReferenceCode],
+        );
+        if (dupRef.rows.length > 0) {
+          throw new ConflictException(
+            `DUPLICATE_MATTER_REFERENCE: Reference code "${input.newMatterReferenceCode}" already exists in this workspace.`,
+          );
         }
 
         const newMatterRes = await client.query<{ id: string }>(
@@ -1834,18 +1980,141 @@ export class MattersService {
           [targetMatterId, actor.tenantId, actor.sub],
         );
 
-        // Carry over active parties seamlessly (so "One Client, One Portal" shows the new Contract/Compliance/Litigation matter immediately!)
-        await client.query(
-          `INSERT INTO matter_parties (
-            tenant_id, matter_id, user_id, party_role, organization_name,
-            phone_whatsapp, portal_access_enabled, invited_by_user_id
-          )
-          SELECT tenant_id, $1, user_id, party_role, organization_name,
-                 phone_whatsapp, portal_access_enabled, $2
-          FROM matter_parties
-          WHERE matter_id = $3`,
-          [targetMatterId, actor.sub, sourceMatterId],
-        );
+        // Carry over active parties seamlessly & re-bind encrypted PII to targetMatterId AAD!
+        const srcParties = await client.query<{
+          user_id: string;
+          party_role: string;
+          organization_name: string | null;
+          phone_whatsapp: string | null;
+          encrypted_tax_or_reg_id: string | null;
+          portal_access_enabled: boolean;
+          can_submit_quarantined_intake: boolean;
+        }>('SELECT * FROM matter_parties WHERE matter_id = $1', [
+          sourceMatterId,
+        ]);
+
+        for (const sp of srcParties.rows) {
+          let reEncryptedTaxId: string | null = null;
+          if (sp.encrypted_tax_or_reg_id) {
+            const plainTax = this.crypto.decryptForTenant({
+              tenantId: actor.tenantId,
+              wrappedDek,
+              matterId: sourceMatterId,
+              fieldPurpose: 'party_tax_id',
+              envelope: sp.encrypted_tax_or_reg_id,
+            });
+            reEncryptedTaxId = this.crypto.encryptForTenant({
+              tenantId: actor.tenantId,
+              wrappedDek,
+              matterId: targetMatterId,
+              fieldPurpose: 'party_tax_id',
+              plaintext: plainTax,
+            });
+          }
+
+          await client.query(
+            `INSERT INTO matter_parties (
+              tenant_id, matter_id, user_id, party_role, organization_name,
+              phone_whatsapp, encrypted_tax_or_reg_id, portal_access_enabled,
+              can_submit_quarantined_intake, invited_by_user_id
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+            [
+              actor.tenantId,
+              targetMatterId,
+              sp.user_id,
+              sp.party_role,
+              sp.organization_name,
+              sp.phone_whatsapp,
+              reEncryptedTaxId,
+              sp.portal_access_enabled,
+              sp.can_submit_quarantined_intake,
+              actor.sub,
+            ],
+          );
+        }
+
+        // Carry over explicitly selected documents with preserved WORM SHA-256 provenance
+        const carriedDocumentIds: string[] = [];
+        for (const srcDocId of input.carryOverDocumentIds) {
+          const srcDocRes = await client.query<{
+            id: string;
+            title: string;
+            category: string;
+            visibility_scope: string;
+            visible_to_party_roles: string[];
+          }>('SELECT * FROM documents WHERE id = $1 AND matter_id = $2', [
+            srcDocId,
+            sourceMatterId,
+          ]);
+          const srcDoc = srcDocRes.rows[0];
+          if (!srcDoc) continue;
+
+          const srcVerRes = await client.query<{
+            file_name: string;
+            mime_type: string;
+            sha256_hex: string;
+            worm_storage_key: string;
+          }>(
+            `SELECT file_name, mime_type, sha256_hex, worm_storage_key
+             FROM document_versions
+             WHERE document_id = $1
+             ORDER BY version_no DESC
+             LIMIT 1`,
+            [srcDocId],
+          );
+          const srcVer = srcVerRes.rows[0];
+          if (!srcVer) continue;
+
+          const verifiedBytes = await this.infra.vault.readVerifiedOriginal({
+            wormStorageKey: srcVer.worm_storage_key,
+            expectedSha256: srcVer.sha256_hex,
+          });
+          const newVerId = randomUUID();
+          const newWorm = await this.infra.vault.writeImmutableOriginal({
+            tenantId: actor.tenantId,
+            matterId: targetMatterId,
+            versionId: newVerId,
+            bytes: verifiedBytes,
+          });
+
+          const createdDocRes = await client.query<{ id: string }>(
+            `INSERT INTO documents (
+              tenant_id, matter_id, title, category, current_version_no,
+              visibility_scope, visible_to_party_roles, created_by_user_id
+            ) VALUES ($1,$2,$3,$4,1,$5,$6,$7)
+            RETURNING id`,
+            [
+              actor.tenantId,
+              targetMatterId,
+              srcDoc.title,
+              srcDoc.category,
+              srcDoc.visibility_scope,
+              srcDoc.visible_to_party_roles,
+              actor.sub,
+            ],
+          );
+          const newDocId = createdDocRes.rows[0]!.id;
+          await client.query(
+            `INSERT INTO document_versions (
+              id, tenant_id, matter_id, document_id, version_no,
+              file_name, mime_type, byte_size, sha256_hex,
+              worm_storage_key, uploaded_by_user_id
+            ) VALUES ($1,$2,$3,$4,1,$5,$6,$7,$8,$9,$10)`,
+            [
+              newVerId,
+              actor.tenantId,
+              targetMatterId,
+              newDocId,
+              srcVer.file_name,
+              srcVer.mime_type,
+              newWorm.byteSize,
+              newWorm.sha256,
+              newWorm.wormStorageKey,
+              actor.sub,
+            ],
+          );
+          carriedDocumentIds.push(newDocId);
+        }
 
         await client.query(
           `INSERT INTO matter_links (
@@ -1880,6 +2149,7 @@ export class MattersService {
           targetMatterId,
           targetModule: input.targetModule,
           linkType: input.linkType,
+          carriedDocumentIds,
         };
       },
     );
@@ -1951,7 +2221,7 @@ export class MattersController {
   @Get('matters/:matterId')
   getMatter(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
   ) {
     return this.matters.getMatterDossier(user, matterId);
   }
@@ -1960,7 +2230,7 @@ export class MattersController {
   @Post('matters/:matterId/ethical-walls')
   addEthicalWall(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.addEthicalWall(user, matterId, body);
@@ -1970,7 +2240,7 @@ export class MattersController {
   @Post('matters/:matterId/team-members')
   addTeamMember(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.addRestrictedTeamMember(user, matterId, body);
@@ -1980,7 +2250,7 @@ export class MattersController {
   @Post('matters/:matterId/parties')
   addParty(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.addMatterParty(
@@ -1994,7 +2264,7 @@ export class MattersController {
   @Post('matters/:matterId/documents')
   uploadDocument(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.uploadVaultDocument(user, matterId, body);
@@ -2004,8 +2274,8 @@ export class MattersController {
   @Patch('matters/:matterId/documents/:documentId/visibility')
   updateVisibility(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
-    @Param('documentId') documentId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('documentId', ParseUUIDPipe) documentId: string,
     @Body() body: unknown,
   ) {
     return this.matters.updateDocumentVisibility(
@@ -2020,9 +2290,9 @@ export class MattersController {
   @Get('matters/:matterId/documents/:documentId/versions/:versionId/download')
   downloadOriginal(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
-    @Param('documentId') documentId: string,
-    @Param('versionId') versionId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('documentId', ParseUUIDPipe) documentId: string,
+    @Param('versionId', ParseUUIDPipe) versionId: string,
   ) {
     return this.matters.downloadVerifiedOriginal(
       user,
@@ -2036,8 +2306,8 @@ export class MattersController {
   @Post('matters/:matterId/ai-extractions/:extractionId/review')
   reviewAiExtraction(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
-    @Param('extractionId') extractionId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('extractionId', ParseUUIDPipe) extractionId: string,
     @Body() body: unknown,
   ) {
     return this.matters.reviewAiExtraction(user, matterId, extractionId, body);
@@ -2047,8 +2317,8 @@ export class MattersController {
   @Patch('matters/:matterId/due-diligence/:itemId')
   updateDueDiligence(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
-    @Param('itemId') itemId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
     @Body() body: unknown,
   ) {
     return this.matters.updateDueDiligenceItem(user, matterId, itemId, body);
@@ -2058,7 +2328,7 @@ export class MattersController {
   @Post('matters/:matterId/milestones')
   createMilestone(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.createMilestone(user, matterId, body);
@@ -2068,8 +2338,8 @@ export class MattersController {
   @Post('matters/:matterId/milestones/:milestoneId/verify')
   verifyMilestone(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
-    @Param('milestoneId') milestoneId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('milestoneId', ParseUUIDPipe) milestoneId: string,
     @Body() body: unknown,
   ) {
     return this.matters.verifyMilestone(user, matterId, milestoneId, body);
@@ -2079,7 +2349,7 @@ export class MattersController {
   @Post('matters/:matterId/payment-stages')
   createPaymentStage(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.createPaymentStage(user, matterId, body);
@@ -2089,8 +2359,8 @@ export class MattersController {
   @Post('matters/:matterId/payment-stages/:stageId/verify')
   verifyPaymentStage(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
-    @Param('stageId') stageId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('stageId', ParseUUIDPipe) stageId: string,
     @Body() body: unknown,
   ) {
     return this.matters.verifyPaymentStage(user, matterId, stageId, body);
@@ -2100,8 +2370,8 @@ export class MattersController {
   @Post('matters/:matterId/intake-drops/:dropId/review')
   reviewIntakeDrop(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
-    @Param('dropId') dropId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('dropId', ParseUUIDPipe) dropId: string,
     @Body() body: unknown,
   ) {
     return this.matters.reviewPortalIntakeDrop(user, matterId, dropId, body);
@@ -2111,7 +2381,7 @@ export class MattersController {
   @Post('matters/:matterId/tasks')
   createTask(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.createTask(user, matterId, body);
@@ -2121,7 +2391,7 @@ export class MattersController {
   @Post('matters/:matterId/cross-module-handoff')
   crossModuleHandoff(
     @CurrentWorkspaceUser() user: WorkspaceClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.matters.createCrossModuleHandoff(user, matterId, body);

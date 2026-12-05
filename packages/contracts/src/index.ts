@@ -443,6 +443,12 @@ export const CreateMatterSchema = z.object({
 });
 export type CreateMatterInput = z.infer<typeof CreateMatterSchema>;
 
+const IsoTimestampSchema = z
+  .string()
+  .refine((val) => !Number.isNaN(Date.parse(val)), {
+    message: 'Must be a valid ISO-8601 date or timestamp.',
+  });
+
 export const AddMatterPartySchema = z.object({
   email: z.string().email(),
   fullName: z.string().min(2).max(140),
@@ -452,6 +458,7 @@ export const AddMatterPartySchema = z.object({
   sensitiveTaxOrRegId: z.string().max(100).optional(),
   portalAccessEnabled: z.boolean().default(true),
   canSubmitQuarantinedIntake: z.boolean().default(false),
+  portalInitialPassword: z.string().min(12).max(128).optional(),
 });
 export type AddMatterPartyInput = z.infer<typeof AddMatterPartySchema>;
 
@@ -485,7 +492,7 @@ export const ReviewAiExtractionSchema = z.object({
     .array(
       z.object({
         title: z.string().min(2).max(200),
-        dueDateIso: z.string(),
+        dueDateIso: IsoTimestampSchema,
         obligationType: z.enum([
           'FILING',
           'RENEWAL',
@@ -505,7 +512,7 @@ export const CreateMilestoneSchema = z.object({
   title: z.string().min(2).max(200),
   description: z.string().max(1000).optional(),
   sequenceOrder: z.number().int().min(1),
-  dueDateIso: z.string().optional(),
+  dueDateIso: IsoTimestampSchema.optional(),
   visibilityScope: VisibilityScopeSchema.default('ALL_PORTAL_PARTIES'),
   visibleToPartyRoles: z
     .array(PartyRoleSchema)

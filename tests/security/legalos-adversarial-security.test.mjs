@@ -318,7 +318,8 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
     assert.equal(invitePartner.status, 201);
     partnerTunde = invitePartner.body;
 
-    const inviteParalegal = await apiFetch(
+    // Replaying the consumed single-use step-up token MUST fail with 403 STEP_UP_TOKEN_ALREADY_USED!
+    const replayStepUp = await apiFetch(
       baseUrl,
       '/api/v1/auth/staff/invite',
       {
@@ -326,6 +327,39 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
         headers: {
           Authorization: `Bearer ${firmA.accessToken}`,
           'X-Step-Up-Token': stepUpSec.body.stepUpToken,
+        },
+        body: {
+          email: 'kemi@alukolaw.ng',
+          fullName: 'Kemi Adeyemi',
+          password: 'ParalegalPassword!2026',
+          staffRole: 'PARALEGAL',
+        },
+      },
+    );
+    assert.equal(replayStepUp.status, 403);
+    assert.match(
+      String(replayStepUp.body.message),
+      /STEP_UP_TOKEN_ALREADY_USED/,
+    );
+
+    const stepUpSec2 = await apiFetch(baseUrl, '/api/v1/auth/mfa/step-up', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${firmA.accessToken}` },
+      body: {
+        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        purpose: 'tenant:manage_security',
+      },
+    });
+    assert.equal(stepUpSec2.status, 201);
+
+    const inviteParalegal = await apiFetch(
+      baseUrl,
+      '/api/v1/auth/staff/invite',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${firmA.accessToken}`,
+          'X-Step-Up-Token': stepUpSec2.body.stepUpToken,
         },
         body: {
           email: 'kemi@alukolaw.ng',
@@ -815,7 +849,289 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
     assert.equal(verifyPay.body.status, 'LAWYER_VERIFIED');
   });
 
-  it('6. verifies unbroken HMAC hash-chained audit ledger & catches rogue superuser DB tampering', async () => {
+  it('6. verifies security audit fixes: MFA bypass/replay blocks, encrypted TOTP, live revocation, polyglot & UUID guards, AI idempotency, cross-module AAD re-encryption & internal milestone zero-leakage', async () => {
+    // A. TOTP secrets are AES-256-GCM encrypted at rest in PostgreSQL (never plaintext Base32)
+    const rawUserRow = await adminPool.query(
+      'SELECT totp_secret_encrypted FROM users WHERE id = $1',
+      [firmA.user.id],
+    );
+    assert.match(
+      String(rawUserRow.rows[0].totp_secret_encrypted),
+      /^v1\$/,
+    );
+
+    // B. Portal login CANNOT bypass MFA when totp_enabled = true by omitting totpCode
+    const portalMfaBypassAttempt = await apiFetch(
+      baseUrl,
+      '/api/v1/auth/login-portal',
+      {
+        method: 'POST',
+        body: {
+          email: 'funke@alukolaw.ng',
+          password: 'StrongManagingPartner!2026',
+        },
+      },
+    );
+    assert.equal(portalMfaBypassAttempt.status, 401);
+    assert.match(
+      String(portalMfaBypassAttempt.body.message),
+      /MFA_TOTP_REQUIRED/,
+    );
+
+    // C. Replaying Partner Tunde's already-consumed login TOTP code in the same 30s window is blocked!
+    const tundeOtpReplay = await apiFetch(
+      baseUrl,
+      '/api/v1/auth/login-workspace',
+      {
+        method: 'POST',
+        body: {
+          email: 'tunde@alukolaw.ng',
+          password: 'PartnerPassword!2026',
+          totpCode: generateTotpCode(partnerTunde.totpSecretBase32),
+        },
+      },
+    );
+    assert.equal(tundeOtpReplay.status, 401);
+    assert.match(
+      String(tundeOtpReplay.body.message),
+      /MFA_TOTP_REPLAY_BLOCKED/,
+    );
+
+    // D. Malformed UUID route param returns 400 Bad Request instead of 500 PostgreSQL syntax error
+    const badUuidRes = await apiFetch(
+      baseUrl,
+      '/api/v1/matters/not-a-valid-uuid',
+      {
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+      },
+    );
+    assert.equal(badUuidRes.status, 400);
+
+    // E. Polyglot script disguised as application/pdf (or missing %PDF- magic bytes) is rejected
+    const polyglotRes = await apiFetch(
+      baseUrl,
+      `/api/v1/matters/${matterIkoyi.matterId}/documents`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+        body: {
+          title: 'Fake PDF Polyglot',
+          fileName: 'spoof.pdf',
+          mimeType: 'application/pdf',
+          contentBase64: Buffer.from(
+            '<html><script>alert(document.cookie)</script></html>',
+          ).toString('base64'),
+        },
+      },
+    );
+    assert.equal(polyglotRes.status, 400);
+
+    // F. Double-reviewing an already finalized AI extraction returns 409 Conflict (no duplicate obligations!)
+    const stepUpAiDup = await apiFetch(baseUrl, '/api/v1/auth/mfa/step-up', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${firmA.accessToken}` },
+      body: {
+        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        purpose: 'ai:review_verify',
+      },
+    });
+    const doubleReview = await apiFetch(
+      baseUrl,
+      `/api/v1/matters/${matterIkoyi.matterId}/ai-extractions/${deedDraftDoc.aiExtraction.id}/review`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${firmA.accessToken}`,
+          'X-Step-Up-Token': stepUpAiDup.body.stepUpToken,
+        },
+        body: { decision: 'VERIFIED' },
+      },
+    );
+    assert.equal(doubleReview.status, 409);
+
+    // G. Live staff deactivation immediately revokes existing Workspace JWTs
+    const kemiTokenRes = await adminPool.query(
+      'UPDATE users SET last_login_totp_step = NULL WHERE id = $1',
+      [paralegalKemi.userId],
+    );
+    assert.ok(kemiTokenRes);
+    const kemiFreshLogin = await apiFetch(
+      baseUrl,
+      '/api/v1/auth/login-workspace',
+      {
+        method: 'POST',
+        body: {
+          email: 'kemi@alukolaw.ng',
+          password: 'ParalegalPassword!2026',
+          totpCode: generateTotpCode(paralegalKemi.totpSecretBase32),
+        },
+      },
+    );
+    assert.equal(kemiFreshLogin.status, 201);
+    await adminPool.query(
+      'UPDATE tenant_members SET is_active = false WHERE tenant_id = $1 AND user_id = $2',
+      [firmA.tenant.id, paralegalKemi.userId],
+    );
+    const kemiRevokedCheck = await apiFetch(baseUrl, '/api/v1/matters', {
+      headers: { Authorization: `Bearer ${kemiFreshLogin.body.accessToken}` },
+    });
+    assert.equal(kemiRevokedCheck.status, 401);
+
+    // H. Cross-module handoff (PROPERTY -> CONTRACTS) re-encrypts party PII under targetMatterId AAD & carries WORM docs!
+    const enableContracts = await apiFetch(
+      baseUrl,
+      '/api/v1/auth/tenant/modules',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+        body: { module: 'CONTRACTS' },
+      },
+    );
+    assert.equal(enableContracts.status, 201);
+
+    const handoffRes = await apiFetch(
+      baseUrl,
+      `/api/v1/matters/${matterIkoyi.matterId}/cross-module-handoff`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+        body: {
+          targetModule: 'CONTRACTS',
+          linkType: 'PROPERTY_TO_CONTRACTS',
+          newMatterTitle: 'Banana Island Facility Management SLA',
+          newMatterReferenceCode: 'LOS-NG-2026-SLA-01',
+          carryOverDocumentIds: [titleSearchDoc.documentId],
+        },
+      },
+    );
+    assert.equal(handoffRes.status, 201);
+    assert.equal(handoffRes.body.carriedDocumentIds.length, 1);
+
+    const targetDossier = await apiFetch(
+      baseUrl,
+      `/api/v1/matters/${handoffRes.body.targetMatterId}`,
+      {
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+      },
+    );
+    assert.equal(targetDossier.status, 200);
+    const carriedBuyer = targetDossier.body.parties.find(
+      (p) => p.email === 'adaeze@investor.ng',
+    );
+    assert.equal(carriedBuyer.sensitiveTaxOrRegId, 'TIN-NG-99281744');
+    assert.equal(targetDossier.body.documents.length, 1);
+
+    // I. INTERNAL_ONLY prerequisite milestone gates Portal payment stage without leaking hidden milestone UUIDs
+    const internalMs = await apiFetch(
+      baseUrl,
+      `/api/v1/matters/${matterIkoyi.matterId}/milestones`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+        body: {
+          title: 'Internal Managing Partner AML Sign-off',
+          sequenceOrder: 10,
+          visibilityScope: 'INTERNAL_ONLY',
+          visibleToPartyRoles: [],
+        },
+      },
+    );
+    assert.equal(internalMs.status, 201);
+
+    const stageInternalGate = await apiFetch(
+      baseUrl,
+      `/api/v1/matters/${matterIkoyi.matterId}/payment-stages`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+        body: {
+          stageName: 'Tranche 2 — Post-AML Escrow Stage',
+          sequenceOrder: 2,
+          amountMinor: 9_000_000_000,
+          currency: 'NGN',
+          beneficiaryLabel: 'Aluko Trust Escrow',
+          escrowOrAccountInstructions: 'GTBank Escrow A/C 0123998877',
+          prerequisiteMilestoneIds: [internalMs.body.milestoneId],
+          visibleToPartyRoles: ['BUYER'],
+        },
+      },
+    );
+    assert.equal(stageInternalGate.status, 201);
+
+    const buyerPortalLogin2 = await apiFetch(
+      baseUrl,
+      '/api/v1/auth/login-portal',
+      {
+        method: 'POST',
+        body: {
+          email: 'adaeze@investor.ng',
+          password: 'AdaezePortalPassword!2026',
+        },
+      },
+    );
+    const buyerCheckInternalGate = await apiFetch(
+      baseUrl,
+      `/api/v1/portal/matters/${matterIkoyi.matterId}`,
+      {
+        headers: {
+          Authorization: `Bearer ${buyerPortalLogin2.body.accessToken}`,
+        },
+      },
+    );
+    const t2Locked = buyerCheckInternalGate.body.paymentStages.find(
+      (s) => s.id === stageInternalGate.body.paymentStageId,
+    );
+    assert.equal(t2Locked.unlockedForPayment, false);
+    assert.equal(t2Locked.escrowInstructions, null);
+    // INTERNAL_ONLY milestone UUID must NOT be leaked in blockingMilestoneIds!
+    assert.deepEqual(t2Locked.blockingMilestoneIds, []);
+
+    // Verify the INTERNAL_ONLY milestone -> Portal now sees Tranche 2 unlocked cleanly!
+    const stepUpInternalMs = await apiFetch(
+      baseUrl,
+      '/api/v1/auth/mfa/step-up',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firmA.accessToken}` },
+        body: {
+          totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+          purpose: 'milestone:verify',
+        },
+      },
+    );
+    await apiFetch(
+      baseUrl,
+      `/api/v1/matters/${matterIkoyi.matterId}/milestones/${internalMs.body.milestoneId}/verify`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${firmA.accessToken}`,
+          'X-Step-Up-Token': stepUpInternalMs.body.stepUpToken,
+        },
+        body: {
+          evidenceDocumentVersionId: titleSearchDoc.versionId,
+          verificationNotes: 'Internal AML clearance signed.',
+        },
+      },
+    );
+
+    const buyerCheckInternalUnlocked = await apiFetch(
+      baseUrl,
+      `/api/v1/portal/matters/${matterIkoyi.matterId}`,
+      {
+        headers: {
+          Authorization: `Bearer ${buyerPortalLogin2.body.accessToken}`,
+        },
+      },
+    );
+    const t2Unlocked = buyerCheckInternalUnlocked.body.paymentStages.find(
+      (s) => s.id === stageInternalGate.body.paymentStageId,
+    );
+    assert.equal(t2Unlocked.unlockedForPayment, true);
+    assert.equal(t2Unlocked.escrowInstructions, 'GTBank Escrow A/C 0123998877');
+  });
+
+  it('7. verifies unbroken HMAC hash-chained audit ledger & catches rogue superuser DB tampering', async () => {
     // 1. Intact audit chain across both WORKSPACE and PORTAL events must pass cryptographic verification
     const auditOk = await apiFetch(
       baseUrl,

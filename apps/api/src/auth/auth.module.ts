@@ -20,6 +20,7 @@ import {
   StepUpMfaSchema,
 } from '@legalos/contracts';
 import {
+  DUMMY_PASSWORD_HASH,
   buildOtpAuthUri,
   generateOpaqueToken,
   generateTotpSecret,
@@ -27,6 +28,7 @@ import {
   sha256Hex,
   verifyPassword,
   verifyTotpCode,
+  verifyTotpCodeWithStep,
 } from '@legalos/crypto';
 import { withBootstrapContext, withWorkspaceContext } from '@legalos/db';
 import {
@@ -35,6 +37,7 @@ import {
   CurrentWorkspaceUser,
   DbService,
   Public,
+  RateLimiterService,
   RequirePermissions,
   type WorkspaceClaims,
 } from '../security/security.module.js';
@@ -63,6 +66,7 @@ export class AuthService {
   constructor(
     private readonly db: DbService,
     private readonly crypto: CryptoService,
+    private readonly rateLimiter: RateLimiterService,
     private readonly audit: AuditLedgerService,
   ) {}
 
@@ -93,6 +97,42 @@ export class AuthService {
     return raw;
   }
 
+  private async verifyAndConsumeLoginTotp(params: {
+    userId: string;
+    totpSecretEncrypted: string;
+    lastLoginTotpStep: string | null;
+    totpCode: string | undefined;
+  }): Promise<void> {
+    if (!params.totpCode) {
+      throw new UnauthorizedException(
+        'MFA_TOTP_REQUIRED: Valid 6-digit authenticator code is required.',
+      );
+    }
+    const secretBase32 = this.crypto.decryptUserTotpSecret(
+      params.userId,
+      params.totpSecretEncrypted,
+    );
+    const check = verifyTotpCodeWithStep(secretBase32, params.totpCode);
+    if (!check.valid || check.matchedStep === null) {
+      throw new UnauthorizedException(
+        'MFA_TOTP_INVALID: Invalid 6-digit authenticator code.',
+      );
+    }
+    const prevStep =
+      params.lastLoginTotpStep !== null
+        ? Number(params.lastLoginTotpStep)
+        : null;
+    if (prevStep !== null && check.matchedStep <= prevStep) {
+      throw new UnauthorizedException(
+        'MFA_TOTP_REPLAY_BLOCKED: Authenticator code was already used in this time window.',
+      );
+    }
+    await this.db.pool.query(
+      'UPDATE users SET last_login_totp_step = $1 WHERE id = $2',
+      [check.matchedStep, params.userId],
+    );
+  }
+
   async registerTenant(rawBody: unknown) {
     const parsed = RegisterTenantSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -101,96 +141,102 @@ export class AuthService {
     const input = parsed.data;
     const normalizedEmail = input.adminEmail.toLowerCase().trim();
 
+    this.rateLimiter.assertWithinLimit({
+      key: `register:${normalizedEmail}`,
+      maxRequests: 10,
+      windowMs: 60_000,
+    });
+
     const tenantId = randomUUID();
+    const userId = randomUUID();
     const wrappedDek = this.crypto.createTenantWrappedDek(tenantId);
     const passwordHash = await hashPassword(input.adminPassword);
     const totpSecret = generateTotpSecret();
+    const encryptedTotp = this.crypto.encryptUserTotpSecret(userId, totpSecret);
     const slug = `${input.tenantName
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '')
       .slice(0, 40)}-${tenantId.slice(0, 8)}`;
 
-    const created = await withBootstrapContext(
-      this.db.pool,
-      tenantId,
-      async (client) => {
-        const existing = await client.query<{ id: string }>(
-          'SELECT id FROM users WHERE email = $1',
-          [normalizedEmail],
-        );
-        if (existing.rows.length > 0) {
-          throw new ConflictException('Email is already registered.');
-        }
+    await withBootstrapContext(this.db.pool, tenantId, async (client) => {
+      const existing = await client.query<{ id: string }>(
+        'SELECT id FROM users WHERE email = $1',
+        [normalizedEmail],
+      );
+      if (existing.rows.length > 0) {
+        throw new ConflictException('Email is already registered.');
+      }
 
-        const userRes = await client.query<{ id: string }>(
-          `INSERT INTO users (email, full_name, password_hash, totp_secret_base32, totp_enabled)
-           VALUES ($1,$2,$3,$4,true)
-           RETURNING id`,
-          [normalizedEmail, input.adminFullName, passwordHash, totpSecret],
-        );
-        const userId = userRes.rows[0]!.id;
+      await client.query(
+        `INSERT INTO users (id, email, full_name, password_hash, totp_secret_encrypted, totp_enabled)
+         VALUES ($1,$2,$3,$4,$5,true)`,
+        [
+          userId,
+          normalizedEmail,
+          input.adminFullName,
+          passwordHash,
+          encryptedTotp,
+        ],
+      );
 
-        await client.query(
-          `INSERT INTO tenants (
-            id, name, slug, tenant_type, jurisdiction, default_currency, wrapped_dek, require_mfa_step_up
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-          [
-            tenantId,
-            input.tenantName,
-            slug,
-            input.tenantType,
-            input.jurisdiction,
-            input.defaultCurrency,
-            wrappedDek,
-            input.requireMfaStepUp,
-          ],
-        );
-
-        for (const mod of input.enabledModules) {
-          await client.query(
-            `INSERT INTO tenant_modules (tenant_id, module, enabled_by_user_id)
-             VALUES ($1,$2,$3)
-             ON CONFLICT (tenant_id, module) DO NOTHING`,
-            [tenantId, mod, userId],
-          );
-        }
-
-        await client.query(
-          `INSERT INTO tenant_members (tenant_id, user_id, staff_role)
-           VALUES ($1,$2,'MANAGING_PARTNER')`,
-          [tenantId, userId],
-        );
-
-        await this.audit.appendEvent(client, {
+      await client.query(
+        `INSERT INTO tenants (
+          id, name, slug, tenant_type, jurisdiction, default_currency, wrapped_dek, require_mfa_step_up
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [
           tenantId,
-          actorUserId: userId,
-          actorMode: 'WORKSPACE',
-          action: 'TENANT_BOOTSTRAPPED',
-          entityType: 'tenant',
-          entityId: tenantId,
-          payload: {
-            tenantName: input.tenantName,
-            tenantType: input.tenantType,
-            jurisdiction: input.jurisdiction,
-            enabledModules: input.enabledModules,
-          },
-        });
+          input.tenantName,
+          slug,
+          input.tenantType,
+          input.jurisdiction,
+          input.defaultCurrency,
+          wrappedDek,
+          input.requireMfaStepUp,
+        ],
+      );
 
-        return { userId };
-      },
-    );
+      for (const mod of input.enabledModules) {
+        await client.query(
+          `INSERT INTO tenant_modules (tenant_id, module, enabled_by_user_id)
+           VALUES ($1,$2,$3)
+           ON CONFLICT (tenant_id, module) DO NOTHING`,
+          [tenantId, mod, userId],
+        );
+      }
+
+      await client.query(
+        `INSERT INTO tenant_members (tenant_id, user_id, staff_role)
+         VALUES ($1,$2,'MANAGING_PARTNER')`,
+        [tenantId, userId],
+      );
+
+      await this.audit.appendEvent(client, {
+        tenantId,
+        actorUserId: userId,
+        actorMode: 'WORKSPACE',
+        action: 'TENANT_BOOTSTRAPPED',
+        entityType: 'tenant',
+        entityId: tenantId,
+        payload: {
+          tenantName: input.tenantName,
+          tenantType: input.tenantType,
+          jurisdiction: input.jurisdiction,
+          enabledModules: input.enabledModules,
+        },
+      });
+    });
 
     const accessToken = await this.crypto.signAccessJwt({
       mode: 'WORKSPACE',
-      sub: created.userId,
+      sub: userId,
       email: normalizedEmail,
       tenantId,
       staffRole: 'MANAGING_PARTNER',
       mfaEnabled: true,
     });
     const refreshToken = await this.issueRefreshToken({
-      userId: created.userId,
+      userId,
       tenantId,
       sessionMode: 'WORKSPACE',
     });
@@ -207,7 +253,7 @@ export class AuthService {
         requireMfaStepUp: input.requireMfaStepUp,
       },
       user: {
-        id: created.userId,
+        id: userId,
         email: normalizedEmail,
         fullName: input.adminFullName,
         staffRole: 'MANAGING_PARTNER' as const,
@@ -232,29 +278,39 @@ export class AuthService {
     const input = parsed.data;
     const normalizedEmail = input.email.toLowerCase().trim();
 
+    this.rateLimiter.assertWithinLimit({
+      key: `login-workspace:${normalizedEmail}`,
+      maxRequests: 12,
+      windowMs: 60_000,
+    });
+
     const userRes = await this.db.pool.query<{
       id: string;
       email: string;
       full_name: string;
       password_hash: string;
-      totp_secret_base32: string | null;
+      totp_secret_encrypted: string | null;
       totp_enabled: boolean;
+      last_login_totp_step: string | null;
     }>('SELECT * FROM users WHERE email = $1', [normalizedEmail]);
 
     const user = userRes.rows[0];
-    if (!user || !(await verifyPassword(input.password, user.password_hash))) {
+    // Always run scrypt even when user does not exist to prevent timing-based email enumeration
+    const passwordValid = await verifyPassword(
+      input.password,
+      user?.password_hash ?? DUMMY_PASSWORD_HASH,
+    );
+    if (!user || !passwordValid) {
       throw new UnauthorizedException('Invalid credentials.');
     }
 
-    if (user.totp_enabled && user.totp_secret_base32) {
-      if (
-        !input.totpCode ||
-        !verifyTotpCode(user.totp_secret_base32, input.totpCode)
-      ) {
-        throw new UnauthorizedException(
-          'MFA_TOTP_REQUIRED: Valid 6-digit authenticator code is required.',
-        );
-      }
+    if (user.totp_enabled && user.totp_secret_encrypted) {
+      await this.verifyAndConsumeLoginTotp({
+        userId: user.id,
+        totpSecretEncrypted: user.totp_secret_encrypted,
+        lastLoginTotpStep: user.last_login_totp_step,
+        totpCode: input.totpCode,
+      });
     }
 
     const memberRes = await this.db.pool.query<{
@@ -319,24 +375,50 @@ export class AuthService {
     const input = parsed.data;
     const normalizedEmail = input.email.toLowerCase().trim();
 
+    this.rateLimiter.assertWithinLimit({
+      key: `login-portal:${normalizedEmail}`,
+      maxRequests: 12,
+      windowMs: 60_000,
+    });
+
     const userRes = await this.db.pool.query<{
       id: string;
       email: string;
       full_name: string;
       password_hash: string;
-      totp_secret_base32: string | null;
+      totp_secret_encrypted: string | null;
       totp_enabled: boolean;
+      last_login_totp_step: string | null;
     }>('SELECT * FROM users WHERE email = $1', [normalizedEmail]);
 
     const user = userRes.rows[0];
-    if (!user || !(await verifyPassword(input.password, user.password_hash))) {
+    const passwordValid = await verifyPassword(
+      input.password,
+      user?.password_hash ?? DUMMY_PASSWORD_HASH,
+    );
+    if (!user || !passwordValid) {
       throw new UnauthorizedException('Invalid portal credentials.');
     }
 
-    if (user.totp_enabled && user.totp_secret_base32 && input.totpCode) {
-      if (!verifyTotpCode(user.totp_secret_base32, input.totpCode)) {
-        throw new UnauthorizedException('Invalid TOTP code.');
-      }
+    // Security fix: MFA MUST NEVER be skippable by omitting totpCode when totp_enabled is true!
+    if (user.totp_enabled && user.totp_secret_encrypted) {
+      await this.verifyAndConsumeLoginTotp({
+        userId: user.id,
+        totpSecretEncrypted: user.totp_secret_encrypted,
+        lastLoginTotpStep: user.last_login_totp_step,
+        totpCode: input.totpCode,
+      });
+    }
+
+    // Security fix: only accounts holding at least one active portal party membership may authenticate into Portal
+    const partyCheck = await this.db.pool.query<{ active: boolean }>(
+      'SELECT has_active_portal_membership($1) AS active',
+      [user.id],
+    );
+    if (!partyCheck.rows[0]?.active) {
+      throw new ForbiddenException(
+        'No active Client Portal party invitations exist for this account.',
+      );
     }
 
     const accessToken = await this.crypto.signAccessJwt({
@@ -370,94 +452,124 @@ export class AuthService {
     }
     const tokenHash = sha256Hex(parsed.data.refreshToken);
 
-    const recordRes = await this.db.pool.query<{
-      id: string;
-      family_id: string;
-      user_id: string;
-      tenant_id: string | null;
-      session_mode: 'WORKSPACE' | 'PORTAL';
-      replaced_by_hash: string | null;
-      revoked_at: Date | null;
-      expires_at: Date;
-    }>('SELECT * FROM refresh_tokens WHERE token_hash = $1', [tokenHash]);
+    const client = await this.db.pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    const record = recordRes.rows[0];
-    if (!record) {
-      throw new UnauthorizedException('Unknown refresh token.');
-    }
+      // Row-level FOR UPDATE lock prevents concurrent refresh race conditions (TOCTOU)
+      const recordRes = await client.query<{
+        id: string;
+        family_id: string;
+        user_id: string;
+        tenant_id: string | null;
+        session_mode: 'WORKSPACE' | 'PORTAL';
+        replaced_by_hash: string | null;
+        revoked_at: Date | null;
+        expires_at: Date;
+      }>('SELECT * FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE', [
+        tokenHash,
+      ]);
 
-    // Reuse detection: if an already-rotated or revoked token is presented, revoke the entire token family!
-    if (record.replaced_by_hash || record.revoked_at) {
-      await this.db.pool.query(
-        'UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL',
-        [record.family_id],
+      const record = recordRes.rows[0];
+      if (!record) {
+        await client.query('ROLLBACK');
+        throw new UnauthorizedException('Unknown refresh token.');
+      }
+
+      // Reuse detection: if an already-rotated or revoked token is presented, revoke the entire token family and COMMIT!
+      if (record.replaced_by_hash || record.revoked_at) {
+        await client.query(
+          'UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL',
+          [record.family_id],
+        );
+        await client.query('COMMIT');
+        throw new UnauthorizedException(
+          'REFRESH_TOKEN_REUSE_DETECTED: Token family has been revoked.',
+        );
+      }
+
+      if (record.expires_at.getTime() <= Date.now()) {
+        await client.query('ROLLBACK');
+        throw new UnauthorizedException('Refresh token expired.');
+      }
+
+      const newRaw = generateOpaqueToken(32);
+      const newHash = sha256Hex(newRaw);
+      const newExpires = new Date(Date.now() + 7 * 86_400_000).toISOString();
+
+      await client.query(
+        'UPDATE refresh_tokens SET replaced_by_hash = $1, revoked_at = now() WHERE id = $2',
+        [newHash, record.id],
       );
-      throw new UnauthorizedException(
-        'REFRESH_TOKEN_REUSE_DETECTED: Token family has been revoked.',
+      await client.query(
+        `INSERT INTO refresh_tokens (
+          family_id, user_id, tenant_id, session_mode, token_hash, expires_at
+        ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz)`,
+        [
+          record.family_id,
+          record.user_id,
+          record.tenant_id,
+          record.session_mode,
+          newHash,
+          newExpires,
+        ],
       );
-    }
 
-    if (record.expires_at.getTime() <= Date.now()) {
-      throw new UnauthorizedException('Refresh token expired.');
-    }
-
-    const newRaw = generateOpaqueToken(32);
-    const newHash = sha256Hex(newRaw);
-    const newExpires = new Date(Date.now() + 7 * 86_400_000).toISOString();
-
-    await this.db.pool.query(
-      'UPDATE refresh_tokens SET replaced_by_hash = $1, revoked_at = now() WHERE id = $2',
-      [newHash, record.id],
-    );
-    await this.db.pool.query(
-      `INSERT INTO refresh_tokens (
-        family_id, user_id, tenant_id, session_mode, token_hash, expires_at
-      ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz)`,
-      [
-        record.family_id,
+      const userRes = await client.query<{
+        email: string;
+        totp_enabled: boolean;
+      }>('SELECT email, totp_enabled FROM users WHERE id = $1', [
         record.user_id,
-        record.tenant_id,
-        record.session_mode,
-        newHash,
-        newExpires,
-      ],
-    );
+      ]);
+      const user = userRes.rows[0]!;
 
-    const userRes = await this.db.pool.query<{
-      email: string;
-      totp_enabled: boolean;
-    }>('SELECT email, totp_enabled FROM users WHERE id = $1', [record.user_id]);
-    const user = userRes.rows[0]!;
+      if (record.session_mode === 'PORTAL') {
+        const portalActive = await client.query<{ active: boolean }>(
+          'SELECT has_active_portal_membership($1) AS active',
+          [record.user_id],
+        );
+        if (!portalActive.rows[0]?.active) {
+          await client.query('ROLLBACK');
+          throw new ForbiddenException('Portal access revoked.');
+        }
 
-    if (record.session_mode === 'PORTAL') {
+        await client.query('COMMIT');
+        const accessToken = await this.crypto.signAccessJwt({
+          mode: 'PORTAL',
+          sub: record.user_id,
+          email: user.email,
+          mfaEnabled: user.totp_enabled,
+        });
+        return { accessToken, refreshToken: newRaw };
+      }
+
+      const memberRes = await client.query<{
+        staff_role: WorkspaceClaims['staffRole'];
+      }>(
+        'SELECT staff_role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
+        [record.tenant_id, record.user_id],
+      );
+      if (!memberRes.rows[0] || !record.tenant_id) {
+        await client.query('ROLLBACK');
+        throw new ForbiddenException('Workspace membership inactive.');
+      }
+
+      await client.query('COMMIT');
       const accessToken = await this.crypto.signAccessJwt({
-        mode: 'PORTAL',
+        mode: 'WORKSPACE',
         sub: record.user_id,
         email: user.email,
+        tenantId: record.tenant_id,
+        staffRole: memberRes.rows[0].staff_role,
         mfaEnabled: user.totp_enabled,
       });
       return { accessToken, refreshToken: newRaw };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-
-    const memberRes = await this.db.pool.query<{
-      staff_role: WorkspaceClaims['staffRole'];
-    }>(
-      'SELECT staff_role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
-      [record.tenant_id, record.user_id],
-    );
-    if (!memberRes.rows[0] || !record.tenant_id) {
-      throw new ForbiddenException('Workspace membership inactive.');
-    }
-
-    const accessToken = await this.crypto.signAccessJwt({
-      mode: 'WORKSPACE',
-      sub: record.user_id,
-      email: user.email,
-      tenantId: record.tenant_id,
-      staffRole: memberRes.rows[0].staff_role,
-      mfaEnabled: user.totp_enabled,
-    });
-    return { accessToken, refreshToken: newRaw };
   }
 
   async issueStepUpToken(actor: WorkspaceClaims, rawBody: unknown) {
@@ -466,19 +578,30 @@ export class AuthService {
       throw new BadRequestException(parsed.error.flatten());
     }
 
+    this.rateLimiter.assertWithinLimit({
+      key: `stepup:${actor.sub}`,
+      maxRequests: 20,
+      windowMs: 60_000,
+    });
+
     const userRes = await this.db.pool.query<{
-      totp_secret_base32: string | null;
+      totp_secret_encrypted: string | null;
       totp_enabled: boolean;
-    }>('SELECT totp_secret_base32, totp_enabled FROM users WHERE id = $1', [
+    }>('SELECT totp_secret_encrypted, totp_enabled FROM users WHERE id = $1', [
       actor.sub,
     ]);
     const user = userRes.rows[0];
-    if (!user?.totp_secret_base32) {
+    if (!user?.totp_secret_encrypted || !user.totp_enabled) {
       throw new ForbiddenException(
-        'MFA_NOT_PROVISIONED: Account must configure TOTP MFA before executing high-assurance actions.',
+        'MFA_NOT_PROVISIONED: Account must configure and enable TOTP MFA before executing high-assurance actions.',
       );
     }
-    if (!verifyTotpCode(user.totp_secret_base32, parsed.data.totpCode)) {
+
+    const secretBase32 = this.crypto.decryptUserTotpSecret(
+      actor.sub,
+      user.totp_secret_encrypted,
+    );
+    if (!verifyTotpCode(secretBase32, parsed.data.totpCode)) {
       throw new UnauthorizedException('Invalid TOTP code for MFA step-up.');
     }
 
@@ -507,6 +630,7 @@ export class AuthService {
     return {
       stepUpToken,
       purpose: parsed.data.purpose,
+      singleUse: true,
       expiresInSeconds: 300,
     };
   }
@@ -517,10 +641,14 @@ export class AuthService {
       throw new BadRequestException(parsed.error.flatten());
     }
     const userRes = await this.db.pool.query<{
-      totp_secret_base32: string | null;
-    }>('SELECT totp_secret_base32 FROM users WHERE id = $1', [actor.sub]);
-    const secret = userRes.rows[0]?.totp_secret_base32;
-    if (!secret || !verifyTotpCode(secret, parsed.data.totpCode)) {
+      totp_secret_encrypted: string | null;
+    }>('SELECT totp_secret_encrypted FROM users WHERE id = $1', [actor.sub]);
+    const enc = userRes.rows[0]?.totp_secret_encrypted;
+    if (!enc) {
+      throw new BadRequestException('No TOTP secret provisioned.');
+    }
+    const secret = this.crypto.decryptUserTotpSecret(actor.sub, enc);
+    if (!verifyTotpCode(secret, parsed.data.totpCode)) {
       throw new UnauthorizedException('Invalid TOTP verification code.');
     }
     await this.db.pool.query(
@@ -537,21 +665,37 @@ export class AuthService {
     }
     const input = parsed.data;
     const email = input.email.toLowerCase().trim();
-    const passwordHash = await hashPassword(input.password);
-    const totpSecret = generateTotpSecret();
 
     return withWorkspaceContext(
       this.db.pool,
       { tenantId: actor.tenantId, userId: actor.sub },
       async (client) => {
-        const userRes = await client.query<{ id: string }>(
-          `INSERT INTO users (email, full_name, password_hash, totp_secret_base32, totp_enabled)
-           VALUES ($1,$2,$3,$4,true)
-           ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name
-           RETURNING id`,
-          [email, input.fullName, passwordHash, totpSecret],
+        const existingUser = await client.query<{ id: string; full_name: string }>(
+          'SELECT id, full_name FROM users WHERE email = $1',
+          [email],
         );
-        const userId = userRes.rows[0]!.id;
+
+        let userId: string;
+        let provisionedTotpSecret: string | null = null;
+        let existingAccountLinked = false;
+
+        if (existingUser.rows[0]) {
+          userId = existingUser.rows[0].id;
+          existingAccountLinked = true;
+        } else {
+          userId = randomUUID();
+          const passwordHash = await hashPassword(input.password);
+          provisionedTotpSecret = generateTotpSecret();
+          const encryptedTotp = this.crypto.encryptUserTotpSecret(
+            userId,
+            provisionedTotpSecret,
+          );
+          await client.query(
+            `INSERT INTO users (id, email, full_name, password_hash, totp_secret_encrypted, totp_enabled)
+             VALUES ($1,$2,$3,$4,$5,true)`,
+            [userId, email, input.fullName, passwordHash, encryptedTotp],
+          );
+        }
 
         await client.query(
           `INSERT INTO tenant_members (tenant_id, user_id, staff_role)
@@ -567,7 +711,7 @@ export class AuthService {
           action: 'STAFF_MEMBER_ADDED',
           entityType: 'tenant_member',
           entityId: userId,
-          payload: { email, staffRole: input.staffRole },
+          payload: { email, staffRole: input.staffRole, existingAccountLinked },
         });
 
         return {
@@ -575,7 +719,8 @@ export class AuthService {
           email,
           fullName: input.fullName,
           staffRole: input.staffRole,
-          totpSecretBase32: totpSecret,
+          existingAccountLinked,
+          totpSecretBase32: provisionedTotpSecret,
         };
       },
     );

@@ -8,6 +8,7 @@ import {
   Module,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
   Post,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -201,39 +202,41 @@ export class PortalService {
           [matterId],
         );
 
-        // Note: To evaluate prerequisite milestones accurately even if a prerequisite milestone had narrower visibility,
-        // check milestone statuses within the visible set (default milestones share party visibility with payment stages).
-        const milestoneMap = new Map(
+        const visibleMilestoneMap = new Map(
           milestonesRes.rows.map((m) => [
             String(m.id),
             {
               id: String(m.id),
               status: m.status as MilestoneStatus,
-              evidenceDocumentVersionId: m.evidence_document_version_id as
-                | string
-                | null,
             },
           ]),
         );
 
-        const portalPaymentStages = stagesRes.rows.map((st) => {
+        const portalPaymentStages = [];
+        for (const st of stagesRes.rows) {
           const prereqIds = (st.prerequisite_milestone_ids as string[]) ?? [];
-          const prereqs = prereqIds.map(
-            (id) =>
-              milestoneMap.get(id) ?? {
-                id,
-                status: 'PENDING' as MilestoneStatus,
-                evidenceDocumentVersionId: null,
-              },
+          // SECURITY DEFINER check evaluates true/false across ALL prerequisite milestones
+          // (including INTERNAL_ONLY partner sign-offs) without leaking hidden milestone UUIDs!
+          const gateCheckRes = await client.query<{ all_verified: boolean }>(
+            'SELECT are_stage_prerequisites_verified($1, $2::uuid[]) AS all_verified',
+            [matterId, prereqIds],
           );
-          const gate = computePaymentStageGate({
-            currentStatus: st.status as PaymentStageStatus,
-            prerequisiteMilestones: prereqs,
+          const unlocked = Boolean(gateCheckRes.rows[0]?.all_verified);
+
+          const effectiveStatus: PaymentStageStatus = !unlocked
+            ? 'LOCKED_PENDING_MILESTONES'
+            : (st.status as PaymentStageStatus) === 'LOCKED_PENDING_MILESTONES'
+              ? 'READY_FOR_PAYMENT'
+              : (st.status as PaymentStageStatus);
+
+          const visibleBlockingMilestoneIds = prereqIds.filter((id) => {
+            const vis = visibleMilestoneMap.get(id);
+            return vis !== undefined && vis.status !== 'VERIFIED';
           });
 
           // Security safeguard: escrow instructions are ONLY decrypted & disclosed once all prerequisite milestones are VERIFIED!
           let escrowInstructions: string | null = null;
-          if (gate.unlocked && st.encrypted_escrow_instructions) {
+          if (unlocked && st.encrypted_escrow_instructions) {
             escrowInstructions = this.crypto.decryptForTenant({
               tenantId: matter.tenant_id,
               wrappedDek: tenantInfo.wrapped_dek,
@@ -243,20 +246,20 @@ export class PortalService {
             });
           }
 
-          return {
+          portalPaymentStages.push({
             id: st.id,
             stageName: st.stage_name,
             sequenceOrder: st.sequence_order,
             amountMinor: Number(st.amount_minor),
             currency: st.currency,
             beneficiaryLabel: st.beneficiary_label,
-            status: gate.effectiveStatus,
-            unlockedForPayment: gate.unlocked,
-            blockingMilestoneIds: gate.blockingMilestoneIds,
+            status: effectiveStatus,
+            unlockedForPayment: unlocked,
+            blockingMilestoneIds: visibleBlockingMilestoneIds,
             escrowInstructions,
             verifiedAt: st.verified_at,
-          };
-        });
+          });
+        }
 
         return {
           disclaimer: LEGALOS_NON_RELIANCE_DISCLAIMER,
@@ -406,6 +409,18 @@ export class PortalService {
           );
         }
 
+        if (input.linkedPaymentStageId) {
+          const stageCheck = await client.query(
+            'SELECT 1 FROM payment_stages WHERE id = $1 AND matter_id = $2',
+            [input.linkedPaymentStageId, matterId],
+          );
+          if (stageCheck.rows.length === 0) {
+            throw new BadRequestException(
+              'INVALID_PAYMENT_STAGE: Linked payment stage is not visible or does not belong to this Matter.',
+            );
+          }
+        }
+
         const intakeId = randomUUID();
         const stored = await this.infra.vault.writeQuarantinedIntake({
           tenantId: permittedParty.tenant_id,
@@ -477,7 +492,7 @@ export class PortalController {
   @Get('matters/:matterId')
   getMatter(
     @CurrentPortalUser() user: PortalClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
   ) {
     return this.portal.getPortalMatterView(user, matterId);
   }
@@ -485,8 +500,8 @@ export class PortalController {
   @Get('matters/:matterId/documents/:documentId/download')
   downloadDocument(
     @CurrentPortalUser() user: PortalClaims,
-    @Param('matterId') matterId: string,
-    @Param('documentId') documentId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
+    @Param('documentId', ParseUUIDPipe) documentId: string,
   ) {
     return this.portal.downloadSharedDocument(user, matterId, documentId);
   }
@@ -494,7 +509,7 @@ export class PortalController {
   @Post('matters/:matterId/intake-drops')
   submitIntakeDrop(
     @CurrentPortalUser() user: PortalClaims,
-    @Param('matterId') matterId: string,
+    @Param('matterId', ParseUUIDPipe) matterId: string,
     @Body() body: unknown,
   ) {
     return this.portal.submitQuarantinedIntakeDrop(user, matterId, body);

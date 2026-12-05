@@ -458,30 +458,48 @@ export function LegalOsApp() {
         : 'Unified Client Portal — Adaeze Nwosu | LegalOS';
   }, [persona]);
 
+  async function computeBrowserSha256Short(input: string): Promise<string> {
+    if (typeof window !== 'undefined' && window.crypto?.subtle) {
+      const digest = await window.crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(input),
+      );
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('')
+        .slice(0, 12);
+    }
+    return 'f4a9b2019c8e';
+  }
+
   function appendAuditRow(
     action: string,
     actorMode: 'WORKSPACE' | 'PORTAL',
     actor: string,
     evidenceShaShort: string | null = null,
   ) {
-    setAuditChain((prev) => {
-      const head = prev[prev.length - 1];
-      const nextSeq = (head?.seqNo ?? 0) + 1;
-      const prevHashShort = head?.entryHashShort ?? '000000000000';
-      const newHash = Math.random().toString(16).slice(2, 14).padEnd(12, '9');
-      return [
-        ...prev,
-        {
-          seqNo: nextSeq,
-          action,
-          actorMode,
-          actor,
-          prevHashShort,
-          entryHashShort: newHash,
-          evidenceShaShort,
-          timestamp: new Date().toISOString(),
-        },
-      ];
+    const timestamp = new Date().toISOString();
+    void computeBrowserSha256Short(
+      `${action}|${actorMode}|${actor}|${evidenceShaShort ?? ''}|${timestamp}`,
+    ).then((entryHashShort) => {
+      setAuditChain((prev) => {
+        const head = prev[prev.length - 1];
+        const nextSeq = (head?.seqNo ?? 0) + 1;
+        const prevHashShort = head?.entryHashShort ?? '000000000000';
+        return [
+          ...prev,
+          {
+            seqNo: nextSeq,
+            action,
+            actorMode,
+            actor,
+            prevHashShort,
+            entryHashShort,
+            evidenceShaShort,
+            timestamp,
+          },
+        ];
+      });
     });
   }
 

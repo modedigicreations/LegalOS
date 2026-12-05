@@ -1,10 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DUMMY_PASSWORD_HASH,
   GENESIS_AUDIT_HASH,
   canonicalizeJson,
   computeAuditEntryHash,
+  decryptRootSecret,
   decryptSensitiveField,
+  encryptRootSecret,
   encryptSensitiveField,
   generateTotpCode,
   generateTotpSecret,
@@ -16,6 +19,7 @@ import {
   verifyPassword,
   verifySha256Integrity,
   verifyTotpCode,
+  verifyTotpCodeWithStep,
   type PersistedAuditChainEntry,
 } from './index.js';
 
@@ -138,5 +142,22 @@ describe('@legalos/crypto cryptographic controls', () => {
     assert.equal(verifyTotpCode(secret, code, fixedTime), true);
     assert.equal(verifyTotpCode(secret, code, fixedTime + 25_000), true);
     assert.equal(verifyTotpCode(secret, code, fixedTime + 120_000), false);
+
+    const stepRes = verifyTotpCodeWithStep(secret, code, fixedTime);
+    assert.equal(stepRes.valid, true);
+    assert.equal(stepRes.matchedStep, Math.floor(fixedTime / 1000 / 30));
+  });
+
+  it('encrypts user TOTP secrets under Master KEK with user-bound AAD and runs dummy scrypt safely', async () => {
+    const secret = generateTotpSecret();
+    const wrapped = encryptRootSecret(TEST_KEK, secret, 'legalos:user-totp:u-1');
+    assert.equal(
+      decryptRootSecret(TEST_KEK, wrapped, 'legalos:user-totp:u-1'),
+      secret,
+    );
+    assert.throws(() =>
+      decryptRootSecret(TEST_KEK, wrapped, 'legalos:user-totp:u-2'),
+    );
+    assert.equal(await verifyPassword('AnyAttempt!123', DUMMY_PASSWORD_HASH), false);
   });
 });

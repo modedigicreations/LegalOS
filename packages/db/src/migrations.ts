@@ -29,9 +29,19 @@ CREATE TABLE IF NOT EXISTS users (
   email text NOT NULL UNIQUE,
   full_name text NOT NULL,
   password_hash text NOT NULL,
-  totp_secret_base32 text,
+  totp_secret_encrypted text,
   totp_enabled boolean NOT NULL DEFAULT false,
+  last_login_totp_step bigint,
   created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS consumed_step_up_tokens (
+  jti text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tenant_id uuid NOT NULL,
+  purpose text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  consumed_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS tenants (
@@ -560,6 +570,20 @@ AS $$
     );
 $$;
 
+CREATE OR REPLACE FUNCTION has_active_portal_membership(p_user_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM matter_parties mp
+    WHERE mp.user_id = p_user_id
+      AND mp.portal_access_enabled = true
+  );
+$$;
+
 CREATE OR REPLACE FUNCTION can_portal_view_item(
   p_matter_id uuid,
   p_visibility_scope text,
@@ -612,6 +636,26 @@ AS $$
         AND mp.user_id = app_user_id()
         AND mp.portal_access_enabled = true
         AND mp.can_submit_quarantined_intake = true
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION are_stage_prerequisites_verified(
+  p_matter_id uuid,
+  p_milestone_ids uuid[]
+)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE(array_length(p_milestone_ids, 1), 0) = 0
+    OR (
+      SELECT count(*)::int = array_length(p_milestone_ids, 1)
+      FROM milestones m
+      WHERE m.matter_id = p_matter_id
+        AND m.id = ANY(p_milestone_ids)
+        AND m.status = 'VERIFIED'
     );
 $$;
 
@@ -688,13 +732,13 @@ CREATE POLICY matters_workspace_update ON matters
 
 DROP POLICY IF EXISTS matter_team_workspace_all ON matter_team_members;
 CREATE POLICY matter_team_workspace_all ON matter_team_members
-  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
-  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
 
 DROP POLICY IF EXISTS ethical_walls_workspace_all ON matter_ethical_walls;
 CREATE POLICY ethical_walls_workspace_all ON matter_ethical_walls
-  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
-  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
 
 DROP POLICY IF EXISTS matter_parties_select ON matter_parties;
 CREATE POLICY matter_parties_select ON matter_parties
@@ -714,8 +758,14 @@ CREATE POLICY matter_parties_update ON matter_parties
 
 DROP POLICY IF EXISTS matter_links_workspace_all ON matter_links;
 CREATE POLICY matter_links_workspace_all ON matter_links
-  FOR ALL USING (can_workspace_access_matter(tenant_id, source_matter_id))
-  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, source_matter_id)
+    AND can_workspace_access_matter(tenant_id, target_matter_id)
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, source_matter_id)
+    AND can_workspace_access_matter(tenant_id, target_matter_id)
+  );
 
 DROP POLICY IF EXISTS documents_select ON documents;
 CREATE POLICY documents_select ON documents

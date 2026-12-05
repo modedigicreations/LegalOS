@@ -3,6 +3,8 @@ import {
   ExecutionContext,
   ForbiddenException,
   Global,
+  HttpException,
+  HttpStatus,
   Injectable,
   Module,
   OnModuleDestroy,
@@ -30,7 +32,9 @@ import {
   GENESIS_AUDIT_HASH,
   canonicalizeJson,
   computeAuditEntryHash,
+  decryptRootSecret,
   decryptSensitiveField,
+  encryptRootSecret,
   encryptSensitiveField,
   generateWrappedTenantDek,
   unwrapTenantDek,
@@ -185,6 +189,22 @@ export class CryptoService {
     return generateWrappedTenantDek(this.masterKekHex, tenantId).wrappedDek;
   }
 
+  encryptUserTotpSecret(userId: string, secretBase32: string): string {
+    return encryptRootSecret(
+      this.masterKekHex,
+      secretBase32,
+      `legalos:user-totp:${userId}`,
+    );
+  }
+
+  decryptUserTotpSecret(userId: string, envelope: string): string {
+    return decryptRootSecret(
+      this.masterKekHex,
+      envelope,
+      `legalos:user-totp:${userId}`,
+    );
+  }
+
   encryptForTenant(params: {
     tenantId: string;
     wrappedDek: string;
@@ -269,6 +289,7 @@ export class CryptoService {
     })
       .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
       .setSubject(params.userId)
+      .setJti(randomUUID())
       .setIssuedAt()
       .setExpirationTime('5m')
       .sign(this.stepUpSecret);
@@ -279,20 +300,55 @@ export class CryptoService {
     expectedUserId: string;
     expectedTenantId: string;
     expectedPurpose: Permission;
-  }): Promise<boolean> {
+  }): Promise<{ valid: boolean; jti?: string; expiresAtIso?: string }> {
     try {
       const { payload } = await jwtVerify(params.token, this.stepUpSecret, {
         algorithms: ['HS256'],
       });
-      return (
+      const ok =
         payload.stepUp === true &&
+        typeof payload.jti === 'string' &&
+        payload.jti.length > 0 &&
         payload.sub === params.expectedUserId &&
         payload.tenantId === params.expectedTenantId &&
-        payload.purpose === params.expectedPurpose
-      );
+        payload.purpose === params.expectedPurpose;
+      if (!ok) return { valid: false };
+      return {
+        valid: true,
+        jti: String(payload.jti),
+        expiresAtIso: new Date(
+          ((payload.exp as number | undefined) ??
+            Math.floor(Date.now() / 1000) + 300) * 1000,
+        ).toISOString(),
+      };
     } catch {
-      return false;
+      return { valid: false };
     }
+  }
+}
+
+@Injectable()
+export class RateLimiterService {
+  private readonly buckets = new Map<string, number[]>();
+
+  assertWithinLimit(params: {
+    key: string;
+    maxRequests: number;
+    windowMs: number;
+  }): void {
+    const now = Date.now();
+    const cutoff = now - params.windowMs;
+    const recent = (this.buckets.get(params.key) ?? []).filter(
+      (ts) => ts > cutoff,
+    );
+    if (recent.length >= params.maxRequests) {
+      throw new HttpException(
+        'RATE_LIMIT_EXCEEDED: Too many authentication or verification attempts. Please wait and try again.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    recent.push(now);
+    this.buckets.set(params.key, recent);
   }
 }
 
@@ -476,6 +532,16 @@ export class LegalOsAuthGuard implements CanActivate {
           'Endpoint requires Unified Client Portal authentication.',
         );
       }
+      // Live revocation check: ensure user still holds at least one active portal party grant
+      const portalActive = await this.db.pool.query<{ active: boolean }>(
+        'SELECT has_active_portal_membership($1) AS active',
+        [claims.sub],
+      );
+      if (!portalActive.rows[0]?.active) {
+        throw new ForbiddenException(
+          'PORTAL_ACCESS_REVOKED: No active portal party access exists for this identity.',
+        );
+      }
       req.user = claims;
       return true;
     }
@@ -486,11 +552,26 @@ export class LegalOsAuthGuard implements CanActivate {
       );
     }
 
+    // Live staff membership & role check (prevents stale JWT privilege persistence after deactivation/demotion)
+    const liveMemberRes = await this.db.pool.query<{ staff_role: StaffRole }>(
+      'SELECT staff_role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
+      [claims.tenantId, claims.sub],
+    );
+    const liveRole = liveMemberRes.rows[0]?.staff_role;
+    if (!liveRole) {
+      throw new UnauthorizedException(
+        'WORKSPACE_MEMBERSHIP_INACTIVE: Staff access has been deactivated.',
+      );
+    }
+    claims.staffRole = liveRole;
+
     const requiredPerms =
       this.reflector.getAllAndOverride<Permission[]>(REQUIRED_PERMS_KEY, [
         context.getHandler(),
         context.getClass(),
       ]) ?? [];
+
+    let consumedStepUpInRequest = false;
 
     for (const perm of requiredPerms) {
       if (!hasStaffPermission(claims.staffRole, perm)) {
@@ -515,16 +596,38 @@ export class LegalOsAuthGuard implements CanActivate {
               `STEP_UP_MFA_REQUIRED: High-assurance action "${perm}" requires an active MFA step-up token.`,
             );
           }
-          const validStepUp = await this.crypto.verifyStepUpToken({
+          const verifiedStepUp = await this.crypto.verifyStepUpToken({
             token: rawStepUp,
             expectedUserId: claims.sub,
             expectedTenantId: claims.tenantId,
             expectedPurpose: perm,
           });
-          if (!validStepUp) {
+          if (!verifiedStepUp.valid || !verifiedStepUp.jti) {
             throw new ForbiddenException(
               `INVALID_STEP_UP_TOKEN: MFA step-up token is expired or not scoped to "${perm}".`,
             );
+          }
+
+          if (!consumedStepUpInRequest) {
+            const consumeRes = await this.db.pool.query(
+              `INSERT INTO consumed_step_up_tokens (jti, user_id, tenant_id, purpose, expires_at)
+               VALUES ($1,$2,$3,$4,$5::timestamptz)
+               ON CONFLICT (jti) DO NOTHING
+               RETURNING jti`,
+              [
+                verifiedStepUp.jti,
+                claims.sub,
+                claims.tenantId,
+                perm,
+                verifiedStepUp.expiresAtIso,
+              ],
+            );
+            if (consumeRes.rows.length === 0) {
+              throw new ForbiddenException(
+                'STEP_UP_TOKEN_ALREADY_USED: Single-use MFA step-up token has already been consumed.',
+              );
+            }
+            consumedStepUpInRequest = true;
           }
         }
       }
@@ -541,6 +644,7 @@ export class LegalOsAuthGuard implements CanActivate {
     DbService,
     InfrastructureService,
     CryptoService,
+    RateLimiterService,
     AuditLedgerService,
     {
       provide: APP_GUARD,
@@ -551,6 +655,7 @@ export class LegalOsAuthGuard implements CanActivate {
     DbService,
     InfrastructureService,
     CryptoService,
+    RateLimiterService,
     AuditLedgerService,
   ],
 })

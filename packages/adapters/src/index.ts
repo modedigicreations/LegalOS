@@ -26,6 +26,11 @@ const BLOCKED_EXECUTABLE_PREFIXES = [
   Buffer.from('#!/', 'utf8'), // Shell script
 ];
 
+const PDF_MAGIC = Buffer.from('%PDF-', 'utf8');
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+const ZIP_DOCX_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+
 export function validateSafeDocumentPayload(params: {
   fileName: string;
   mimeType: string;
@@ -41,6 +46,15 @@ export function validateSafeDocumentPayload(params: {
       `PAYLOAD_TOO_LARGE: Document exceeds ${maxBytes} byte limit.`,
     );
   }
+  if (
+    /[/\\]/.test(params.fileName) ||
+    params.fileName.includes('..') ||
+    /[\x00-\x1f\x7f]/.test(params.fileName)
+  ) {
+    throw new Error(
+      'UNSAFE_FILENAME_REJECTED: File name must not contain path separators, traversal sequences, or control characters.',
+    );
+  }
   if (!ALLOWED_LEGAL_MIME_TYPES.has(params.mimeType)) {
     throw new Error(
       `UNSUPPORTED_MIME_TYPE: ${params.mimeType} is blocked by Vault security policy (no HTML/SVG/active scripts permitted).`,
@@ -50,8 +64,12 @@ export function validateSafeDocumentPayload(params: {
   if (
     lowerName.endsWith('.exe') ||
     lowerName.endsWith('.sh') ||
+    lowerName.endsWith('.bat') ||
+    lowerName.endsWith('.cmd') ||
     lowerName.endsWith('.js') ||
+    lowerName.endsWith('.mjs') ||
     lowerName.endsWith('.html') ||
+    lowerName.endsWith('.htm') ||
     lowerName.endsWith('.svg')
   ) {
     throw new Error(
@@ -67,6 +85,61 @@ export function validateSafeDocumentPayload(params: {
         'MALICIOUS_SIGNATURE_BLOCKED: Executable binary signature detected.',
       );
     }
+  }
+
+  // Block HTML/SVG/script polyglots disguised inside allowed MIME types
+  const headSample = params.bytes
+    .subarray(0, Math.min(params.bytes.length, 512))
+    .toString('utf8')
+    .toLowerCase();
+  if (
+    headSample.includes('<script') ||
+    headSample.includes('<!doctype html') ||
+    headSample.includes('<html') ||
+    headSample.includes('<svg')
+  ) {
+    throw new Error(
+      'ACTIVE_CONTENT_POLYGLOT_BLOCKED: Embedded HTML/SVG/script markup is prohibited.',
+    );
+  }
+
+  // Positive magic-byte verification per declared binary MIME type
+  if (
+    params.mimeType === 'application/pdf' &&
+    (params.bytes.length < PDF_MAGIC.length ||
+      !params.bytes.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC))
+  ) {
+    throw new Error(
+      'MAGIC_BYTE_MISMATCH: Declared application/pdf payload lacks %PDF- header.',
+    );
+  }
+  if (
+    params.mimeType === 'image/png' &&
+    (params.bytes.length < PNG_MAGIC.length ||
+      !params.bytes.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC))
+  ) {
+    throw new Error(
+      'MAGIC_BYTE_MISMATCH: Declared image/png payload lacks valid PNG header.',
+    );
+  }
+  if (
+    params.mimeType === 'image/jpeg' &&
+    (params.bytes.length < JPEG_MAGIC.length ||
+      !params.bytes.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC))
+  ) {
+    throw new Error(
+      'MAGIC_BYTE_MISMATCH: Declared image/jpeg payload lacks valid JPEG header.',
+    );
+  }
+  if (
+    params.mimeType ===
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document' &&
+    (params.bytes.length < ZIP_DOCX_MAGIC.length ||
+      !params.bytes.subarray(0, ZIP_DOCX_MAGIC.length).equals(ZIP_DOCX_MAGIC))
+  ) {
+    throw new Error(
+      'MAGIC_BYTE_MISMATCH: Declared DOCX payload lacks valid OOXML container header.',
+    );
   }
 }
 

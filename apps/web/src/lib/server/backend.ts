@@ -18,7 +18,7 @@ export const PROFILE_COOKIE = SECURE_COOKIES ? '__Host-legalos_profile' : 'legal
 
 const REFRESH_MAX_AGE_S = 7 * 24 * 60 * 60; // matches the API's refresh lifetime
 
-export type SessionMode = 'WORKSPACE' | 'PORTAL';
+export type SessionMode = 'WORKSPACE' | 'PORTAL' | 'PLATFORM';
 
 export interface SessionProfile {
   mode: SessionMode;
@@ -130,7 +130,7 @@ export function readProfile(req: NextRequest): SessionProfile | null {
   if (!raw) return null;
   try {
     const p = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as SessionProfile;
-    return p && (p.mode === 'WORKSPACE' || p.mode === 'PORTAL') ? p : null;
+    return p && (p.mode === 'WORKSPACE' || p.mode === 'PORTAL' || p.mode === 'PLATFORM') ? p : null;
   } catch {
     return null;
   }

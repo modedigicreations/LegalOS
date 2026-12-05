@@ -6,7 +6,7 @@ import { useSession } from '@/lib/client/session';
 import { ActionStatus, Field, useAction } from './ui';
 
 export function PasswordForm({ path }: { path: string }) {
-  const { api, logout } = useSession();
+  const { api, logout, profile } = useSession();
   const router = useRouter();
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -19,8 +19,9 @@ export function PasswordForm({ path }: { path: string }) {
         void action.run(async () => {
           if (next !== confirm) throw new Error('The new passwords do not match.');
           await api(path, { body: { currentPassword: current, newPassword: next } });
+          const mode = profile?.mode;
           await logout().catch(() => undefined);
-          router.replace('/login');
+          router.replace(mode === 'PLATFORM' ? '/login?mode=platform' : mode === 'PORTAL' ? '/login?mode=portal' : '/login');
         });
       }}
     >

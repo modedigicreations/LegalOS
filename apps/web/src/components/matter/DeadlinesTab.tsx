@@ -120,7 +120,7 @@ function CloseObligation({ matterId, o, dossier, onDone }: { matterId: string; o
   const [evidence, setEvidence] = useState('');
   const [note, setNote] = useState('');
   const [reason, setReason] = useState('');
-  const action = useAction();
+  const action = useAction({ persist: true });
   return (
     <>
       <ActionStatus error={action.error} message={action.message} />

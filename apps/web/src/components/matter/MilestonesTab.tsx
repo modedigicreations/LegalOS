@@ -24,7 +24,7 @@ function VerifyMilestone({ matterId, m, dossier, reload }: { matterId: string; m
   const { api } = useSession();
   const [evidence, setEvidence] = useState('');
   const [notes, setNotes] = useState('');
-  const action = useAction();
+  const action = useAction({ persist: true });
   return (
     <form
       onSubmit={(e) => {
@@ -53,7 +53,7 @@ function VerifyMilestone({ matterId, m, dossier, reload }: { matterId: string; m
 function VerifyPayment({ matterId, st, dossier, reload }: { matterId: string; st: Row; dossier: Dossier; reload: () => Promise<void> }) {
   const { api } = useSession();
   const [receipt, setReceipt] = useState<string>(st.receipt_document_version_id ?? '');
-  const action = useAction();
+  const action = useAction({ persist: true });
   return (
     <form
       onSubmit={(e) => {

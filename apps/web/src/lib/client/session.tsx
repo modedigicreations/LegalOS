@@ -11,7 +11,12 @@ import {
   type ReactNode,
 } from 'react';
 
-export type SessionMode = 'WORKSPACE' | 'PORTAL';
+export type SessionMode = 'WORKSPACE' | 'PORTAL' | 'PLATFORM';
+
+/** Landing page for each kind of session. */
+export function homeFor(mode: SessionMode | undefined): string {
+  return mode === 'PORTAL' ? '/portal' : mode === 'PLATFORM' ? '/platform' : '/workspace';
+}
 
 export interface SessionProfile {
   mode: SessionMode;
@@ -77,6 +82,7 @@ interface SessionContextValue {
     tenant: Record<string, unknown>;
   }>;
   logout: () => Promise<void>;
+  switchWorkspace: (tenantId: string) => Promise<SessionProfile>;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -252,9 +258,35 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [signedOut]);
 
+  const switchWorkspace = useCallback<SessionContextValue['switchWorkspace']>(
+    async (tenantId) => {
+      const run = async () => {
+        const res = await fetch('/api/session/switch', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${accessToken.current ?? ''}`,
+          },
+          body: JSON.stringify({ tenantId }),
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+        const data = await readJson(res);
+        if (!res.ok) throw new ApiError(describeError(data), res.status, data);
+        return adopt(data as Record<string, unknown>);
+      };
+      // Hold the refresh lock so no other tab rotates the old token mid-switch.
+      const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+      return locks
+        ? (locks.request('legalos-session-refresh', run) as unknown as Promise<SessionProfile>)
+        : run();
+    },
+    [adopt],
+  );
+
   const value = useMemo(
-    () => ({ status, profile, api, login, register, logout }),
-    [status, profile, api, login, register, logout],
+    () => ({ status, profile, api, login, register, logout, switchWorkspace }),
+    [status, profile, api, login, register, logout, switchWorkspace],
   );
 
   return (

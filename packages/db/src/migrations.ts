@@ -1328,3 +1328,53 @@ CREATE POLICY contracts_workspace ON contracts
     OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
   );
 `;
+
+// ============================================================================
+// PLATFORM ADMINISTRATION
+// Platform administrators manage workspaces as a whole. They never read matter
+// contents: the only cross-workspace read is the summary function below, which
+// returns counts and dates, and only inside a PLATFORM session.
+// ============================================================================
+export const LEGALOS_PLATFORM_SQL = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_platform_admin boolean NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password boolean NOT NULL DEFAULT false;
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS suspended_at timestamptz;
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS suspended_reason text;
+
+ALTER TABLE refresh_tokens DROP CONSTRAINT IF EXISTS refresh_tokens_session_mode_check;
+ALTER TABLE refresh_tokens ADD CONSTRAINT refresh_tokens_session_mode_check
+  CHECK (session_mode IN ('WORKSPACE', 'PORTAL', 'PLATFORM'));
+
+CREATE OR REPLACE FUNCTION platform_workspace_overview()
+RETURNS TABLE(
+  tenant_id uuid,
+  name text,
+  tenant_type text,
+  jurisdiction text,
+  created_at timestamptz,
+  suspended_at timestamptz,
+  suspended_reason text,
+  active_staff integer,
+  matter_count integer,
+  open_obligations integer,
+  last_activity_at timestamptz
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF app_mode() IS DISTINCT FROM 'PLATFORM' THEN
+    RAISE EXCEPTION 'platform_workspace_overview requires a platform session';
+  END IF;
+  RETURN QUERY
+    SELECT t.id, t.name, t.tenant_type, t.jurisdiction, t.created_at, t.suspended_at, t.suspended_reason,
+           (SELECT count(*)::int FROM tenant_members tm WHERE tm.tenant_id = t.id AND tm.is_active),
+           (SELECT count(*)::int FROM matters m WHERE m.tenant_id = t.id),
+           (SELECT count(*)::int FROM obligations o WHERE o.tenant_id = t.id AND o.status IN ('ACTIVE', 'OVERDUE')),
+           (SELECT max(ae.occurred_at) FROM audit_events ae WHERE ae.tenant_id = t.id)
+      FROM tenants t
+     ORDER BY t.created_at DESC;
+END;
+$$;
+`;

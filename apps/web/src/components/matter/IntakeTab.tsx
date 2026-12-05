@@ -13,7 +13,7 @@ function Review({ matterId, drop, reload }: { matterId: string; drop: Row; reloa
   const [category, setCategory] = useState(drop.purpose === 'PAYMENT_RECEIPT' ? 'PAYMENT_RECEIPT' : drop.purpose === 'KYC_DOCUMENT' ? 'IDENTITY_KYC' : drop.purpose === 'SURVEY_PLAN_SUBMISSION' ? 'SURVEY_PLAN' : 'OTHER');
   const [scope, setScope] = useState('INTERNAL_ONLY');
   const [roles, setRoles] = useState<string[]>(['CLIENT', 'BUYER', 'SELLER']);
-  const action = useAction();
+  const action = useAction({ persist: true });
   const decide = (decision: 'PROMOTED_TO_VAULT' | 'REJECTED') =>
     action.run(async () => {
       await api(`matters/${matterId}/intake-drops/${drop.id}/review`, {

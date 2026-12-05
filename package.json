@@ -14,10 +14,14 @@
     "test:security": "node --test --test-concurrency=1 tests/security/*.test.mjs",
     "dev:api": "npm run start --workspace=@legalos/api",
     "dev:web": "npm run dev --workspace=@legalos/web",
+    "test:e2e": "node tests/e2e/web-phone.e2e.mjs",
     "build:packages": "npm run build -w @legalos/contracts -w @legalos/crypto && npm run build -w @legalos/db -w @legalos/adapters"
   },
   "engines": {
     "node": ">=20.0.0",
     "npm": ">=10.0.0"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
   }
 }

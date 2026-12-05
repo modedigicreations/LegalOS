@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS users (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_stepup_totp_step bigint;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at timestamptz;
+
 CREATE TABLE IF NOT EXISTS consumed_step_up_tokens (
   jti text PRIMARY KEY,
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -476,6 +479,16 @@ $$;
 -- 8. SECURITY DEFINER ACCESS PREDICATES & POSTGRESQL ROW-LEVEL SECURITY (RLS)
 -- ============================================================================
 
+CREATE OR REPLACE FUNCTION matter_tenant_id(p_matter_id uuid)
+RETURNS uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT m.tenant_id FROM matters m WHERE m.id = p_matter_id;
+$$;
+
 CREATE OR REPLACE FUNCTION can_workspace_read_matter_row(
   p_tenant_id uuid,
   p_matter_id uuid,
@@ -854,8 +867,12 @@ CREATE POLICY timeline_select ON timeline_events
 DROP POLICY IF EXISTS timeline_insert ON timeline_events;
 CREATE POLICY timeline_insert ON timeline_events
   FOR INSERT WITH CHECK (
-    (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
-    OR (app_mode() = 'PORTAL' AND can_portal_access_matter(matter_id))
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (
+      app_mode() = 'PORTAL'
+      AND can_portal_access_matter(matter_id)
+      AND tenant_id = matter_tenant_id(matter_id)
+    )
   );
 
 DROP POLICY IF EXISTS property_tx_select ON property_transactions;
@@ -916,15 +933,29 @@ DROP POLICY IF EXISTS audit_events_insert ON audit_events;
 CREATE POLICY audit_events_insert ON audit_events
   FOR INSERT WITH CHECK (
     (app_mode() IN ('WORKSPACE', 'BOOTSTRAP') AND tenant_id = app_tenant_id())
-    OR (app_mode() = 'PORTAL' AND matter_id IS NOT NULL AND can_portal_access_matter(matter_id))
+    OR (
+      app_mode() = 'PORTAL'
+      AND matter_id IS NOT NULL
+      AND can_portal_access_matter(matter_id)
+      AND tenant_id = matter_tenant_id(matter_id)
+    )
   );
 `;
 
-export const LEGALOS_APP_ROLE_GRANTS_SQL = `
+/**
+ * Creates (or re-keys) the non-superuser application role. The password comes
+ * from LEGALOS_APP_DB_PASSWORD; the development default is only allowed outside
+ * production (see runMigrations).
+ */
+export function buildAppRoleGrantsSql(appRolePassword: string): string {
+  const quoted = `'${appRolePassword.replace(/'/g, "''")}'`;
+  return `
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'legalos_app') THEN
-    CREATE ROLE legalos_app LOGIN PASSWORD 'legalos_dev_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    EXECUTE format('CREATE ROLE legalos_app LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', ${quoted});
+  ELSE
+    EXECUTE format('ALTER ROLE legalos_app WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', ${quoted});
   END IF;
 END
 $$;
@@ -934,5 +965,13 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO legalos_a
 -- WORM & Audit Ledger privilege hardening: app role CANNOT update or delete audit events or document versions
 REVOKE UPDATE, DELETE ON audit_events FROM legalos_app;
 REVOKE UPDATE, DELETE ON document_versions FROM legalos_app;
+-- Ethical walls can be added, never silently removed by the application
+REVOKE DELETE ON matter_ethical_walls FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
+}
+
+export const DEV_APP_ROLE_PASSWORD = 'legalos_dev_password';
+
+/** @deprecated use buildAppRoleGrantsSql */
+export const LEGALOS_APP_ROLE_GRANTS_SQL = buildAppRoleGrantsSql(DEV_APP_ROLE_PASSWORD);

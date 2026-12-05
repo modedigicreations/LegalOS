@@ -1,11 +1,11 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
+import { startTestCluster } from './pg-harness.mjs';
 import { generateTotpCode } from '../../packages/crypto/dist/index.js';
 import { createPgPool, withWorkspaceContext } from '../../packages/db/dist/index.js';
 
@@ -19,6 +19,23 @@ function getFreePort() {
     });
     srv.on('error', reject);
   });
+}
+
+// Step-up codes are single-use per 30s time step (replay protection), so
+// consecutive step-ups need distinct steps: use the next step (the server
+// accepts +/-1) or wait for the clock to move on.
+const lastStepUpStep = new Map();
+async function freshStepUpTotp(secretBase32) {
+  for (;;) {
+    const nowStep = Math.floor(Date.now() / 30_000);
+    const last = lastStepUpStep.get(secretBase32) ?? -Infinity;
+    const candidate = Math.max(nowStep, last + 1);
+    if (candidate <= nowStep + 1) {
+      lastStepUpStep.set(secretBase32, candidate);
+      return generateTotpCode(secretBase32, candidate * 30_000 + 1);
+    }
+    await new Promise((r) => setTimeout(r, (nowStep + 1) * 30_000 - Date.now() + 50));
+  }
 }
 
 async function apiFetch(baseUrl, route, options = {}) {
@@ -37,8 +54,7 @@ async function apiFetch(baseUrl, route, options = {}) {
 
 describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
   let tmpRoot;
-  let pgDataDir;
-  let pgSocketDir;
+  let pgCluster;
   let pgPort;
   let app;
   let baseUrl;
@@ -57,32 +73,10 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
 
   before(async () => {
     tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'legalos-sec-'));
-    pgDataDir = path.join(tmpRoot, 'pgdata');
-    pgSocketDir = path.join(tmpRoot, 'pgsock');
-    execFileSync('mkdir', ['-p', pgSocketDir]);
 
     pgPort = await getFreePort();
 
-    execFileSync('/opt/homebrew/bin/initdb', [
-      '-D',
-      pgDataDir,
-      '-U',
-      'postgres',
-      '-A',
-      'trust',
-      '--no-locale',
-      '--encoding=UTF8',
-    ]);
-
-    execFileSync('/opt/homebrew/bin/pg_ctl', [
-      '-D',
-      pgDataDir,
-      '-l',
-      path.join(tmpRoot, 'postgres.log'),
-      '-o',
-      `-F -k ${pgSocketDir} -h 127.0.0.1 -p ${pgPort}`,
-      'start',
-    ]);
+    pgCluster = startTestCluster({ tmpRoot, port: pgPort });
 
     const bootstrapPool = createPgPool(
       `postgresql://postgres@127.0.0.1:${pgPort}/postgres`,
@@ -123,19 +117,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
     if (appPool) await appPool.end().catch(() => {});
     if (adminPool) await adminPool.end().catch(() => {});
     if (app) await app.close().catch(() => {});
-    if (pgDataDir) {
-      try {
-        execFileSync('/opt/homebrew/bin/pg_ctl', [
-          '-D',
-          pgDataDir,
-          '-m',
-          'immediate',
-          'stop',
-        ]);
-      } catch {
-        // ignore shutdown errors
-      }
-    }
+    if (pgCluster) pgCluster.stop();
     if (tmpRoot) {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -296,7 +278,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${firmA.accessToken}` },
       body: {
-        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
         purpose: 'tenant:manage_security',
       },
     });
@@ -346,7 +328,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${firmA.accessToken}` },
       body: {
-        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
         purpose: 'tenant:manage_security',
       },
     });
@@ -399,7 +381,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${firmA.accessToken}` },
       body: {
-        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
         purpose: 'ethical_wall:manage',
       },
     });
@@ -543,7 +525,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${firmA.accessToken}` },
       body: {
-        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
         purpose: 'ai:review_verify',
       },
     });
@@ -745,7 +727,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${firmA.accessToken}` },
       body: {
-        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
         purpose: 'milestone:verify',
       },
     });
@@ -827,7 +809,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${firmA.accessToken}` },
       body: {
-        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
         purpose: 'payment_stage:verify',
       },
     });
@@ -879,6 +861,17 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
     );
 
     // C. Replaying Partner Tunde's already-consumed login TOTP code in the same 30s window is blocked!
+    // (Log in fresh first so the replay is independent of how long earlier tests took.)
+    const tundeCode = generateTotpCode(partnerTunde.totpSecretBase32);
+    const tundeFresh = await apiFetch(baseUrl, '/api/v1/auth/login-workspace', {
+      method: 'POST',
+      body: {
+        email: 'tunde@alukolaw.ng',
+        password: 'PartnerPassword!2026',
+        totpCode: tundeCode,
+      },
+    });
+    assert.equal(tundeFresh.status, 201);
     const tundeOtpReplay = await apiFetch(
       baseUrl,
       '/api/v1/auth/login-workspace',
@@ -887,7 +880,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
         body: {
           email: 'tunde@alukolaw.ng',
           password: 'PartnerPassword!2026',
-          totpCode: generateTotpCode(partnerTunde.totpSecretBase32),
+          totpCode: tundeCode,
         },
       },
     );
@@ -931,7 +924,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${firmA.accessToken}` },
       body: {
-        totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+        totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
         purpose: 'ai:review_verify',
       },
     });
@@ -1094,7 +1087,7 @@ describe('LegalOS Adversarial Security, RLS, WORM & Multi-Party Suite', () => {
         method: 'POST',
         headers: { Authorization: `Bearer ${firmA.accessToken}` },
         body: {
-          totpCode: generateTotpCode(firmA.mfaProvisioning.totpSecretBase32),
+          totpCode: await freshStepUpTotp(firmA.mfaProvisioning.totpSecretBase32),
           purpose: 'milestone:verify',
         },
       },

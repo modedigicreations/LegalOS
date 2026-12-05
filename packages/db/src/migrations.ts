@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS users (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_stepup_totp_step bigint;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at timestamptz;
+
 CREATE TABLE IF NOT EXISTS consumed_step_up_tokens (
   jti text PRIMARY KEY,
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -476,6 +479,16 @@ $$;
 -- 8. SECURITY DEFINER ACCESS PREDICATES & POSTGRESQL ROW-LEVEL SECURITY (RLS)
 -- ============================================================================
 
+CREATE OR REPLACE FUNCTION matter_tenant_id(p_matter_id uuid)
+RETURNS uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT m.tenant_id FROM matters m WHERE m.id = p_matter_id;
+$$;
+
 CREATE OR REPLACE FUNCTION can_workspace_read_matter_row(
   p_tenant_id uuid,
   p_matter_id uuid,
@@ -717,6 +730,7 @@ CREATE POLICY matters_workspace_select ON matters
   FOR SELECT USING (
     can_workspace_read_matter_row(tenant_id, id, is_restricted, created_by_user_id)
     OR can_portal_access_matter(id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
   );
 
 DROP POLICY IF EXISTS matters_workspace_insert ON matters;
@@ -825,8 +839,14 @@ CREATE POLICY tasks_workspace_only ON tasks
 
 DROP POLICY IF EXISTS obligations_workspace_only ON obligations;
 CREATE POLICY obligations_workspace_only ON obligations
-  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
-  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  );
 
 DROP POLICY IF EXISTS milestones_select ON milestones;
 CREATE POLICY milestones_select ON milestones
@@ -854,8 +874,12 @@ CREATE POLICY timeline_select ON timeline_events
 DROP POLICY IF EXISTS timeline_insert ON timeline_events;
 CREATE POLICY timeline_insert ON timeline_events
   FOR INSERT WITH CHECK (
-    (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
-    OR (app_mode() = 'PORTAL' AND can_portal_access_matter(matter_id))
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (
+      app_mode() = 'PORTAL'
+      AND can_portal_access_matter(matter_id)
+      AND tenant_id = matter_tenant_id(matter_id)
+    )
   );
 
 DROP POLICY IF EXISTS property_tx_select ON property_transactions;
@@ -909,22 +933,36 @@ CREATE POLICY payment_stages_update ON payment_stages
 DROP POLICY IF EXISTS audit_events_select ON audit_events;
 CREATE POLICY audit_events_select ON audit_events
   FOR SELECT USING (
-    app_mode() IN ('WORKSPACE', 'BOOTSTRAP') AND tenant_id = app_tenant_id()
+    app_mode() IN ('WORKSPACE', 'BOOTSTRAP', 'SYSTEM') AND tenant_id = app_tenant_id()
   );
 
 DROP POLICY IF EXISTS audit_events_insert ON audit_events;
 CREATE POLICY audit_events_insert ON audit_events
   FOR INSERT WITH CHECK (
-    (app_mode() IN ('WORKSPACE', 'BOOTSTRAP') AND tenant_id = app_tenant_id())
-    OR (app_mode() = 'PORTAL' AND matter_id IS NOT NULL AND can_portal_access_matter(matter_id))
+    (app_mode() IN ('WORKSPACE', 'BOOTSTRAP', 'SYSTEM') AND tenant_id = app_tenant_id())
+    OR (
+      app_mode() = 'PORTAL'
+      AND matter_id IS NOT NULL
+      AND can_portal_access_matter(matter_id)
+      AND tenant_id = matter_tenant_id(matter_id)
+    )
   );
 `;
 
-export const LEGALOS_APP_ROLE_GRANTS_SQL = `
+/**
+ * Creates (or re-keys) the non-superuser application role. The password comes
+ * from LEGALOS_APP_DB_PASSWORD; the development default is only allowed outside
+ * production (see runMigrations).
+ */
+export function buildAppRoleGrantsSql(appRolePassword: string): string {
+  const quoted = `'${appRolePassword.replace(/'/g, "''")}'`;
+  return `
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'legalos_app') THEN
-    CREATE ROLE legalos_app LOGIN PASSWORD 'legalos_dev_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    EXECUTE format('CREATE ROLE legalos_app LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', ${quoted});
+  ELSE
+    EXECUTE format('ALTER ROLE legalos_app WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', ${quoted});
   END IF;
 END
 $$;
@@ -934,5 +972,359 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO legalos_a
 -- WORM & Audit Ledger privilege hardening: app role CANNOT update or delete audit events or document versions
 REVOKE UPDATE, DELETE ON audit_events FROM legalos_app;
 REVOKE UPDATE, DELETE ON document_versions FROM legalos_app;
+-- Ethical walls can be added, never silently removed by the application
+REVOKE DELETE ON matter_ethical_walls FROM legalos_app;
+-- Fee ledger rows are never deleted (write off instead); outbox rows are history
+REVOKE DELETE ON fee_entries FROM legalos_app;
+REVOKE DELETE ON reminder_outbox FROM legalos_app;
+-- Contracts are terminated, never deleted; templates are deactivated
+REVOKE DELETE ON contracts FROM legalos_app;
+REVOKE DELETE ON contract_templates FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
+`;
+}
+
+export const DEV_APP_ROLE_PASSWORD = 'legalos_dev_password';
+
+/** @deprecated use buildAppRoleGrantsSql */
+export const LEGALOS_APP_ROLE_GRANTS_SQL = buildAppRoleGrantsSql(DEV_APP_ROLE_PASSWORD);
+
+/**
+ * Obligation & deadline engine (durable reminder outbox) and fee ledger.
+ * Runs after LEGALOS_SCHEMA_SQL and before the role grants.
+ */
+export const LEGALOS_ENGINE_SQL = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_e164 text;
+
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS description text;
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS responsible_user_id uuid REFERENCES users(id);
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS reminder_offsets_days integer[] NOT NULL DEFAULT ARRAY[30, 7, 1];
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS fulfilled_at timestamptz;
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS fulfilled_by_user_id uuid REFERENCES users(id);
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS fulfilment_evidence_version_id uuid REFERENCES document_versions(id);
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS status_note text;
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS obligations_status_due_idx ON obligations (status, due_date);
+
+CREATE TABLE IF NOT EXISTS reminder_outbox (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  obligation_id uuid NOT NULL REFERENCES obligations(id) ON DELETE CASCADE,
+  channel text NOT NULL CHECK (channel IN ('EMAIL', 'SMS', 'WHATSAPP')),
+  kind text NOT NULL CHECK (kind IN ('UPCOMING', 'OVERDUE')),
+  offset_days integer,
+  recipient_user_id uuid NOT NULL REFERENCES users(id),
+  recipient_address text,
+  subject text NOT NULL,
+  body text NOT NULL,
+  scheduled_for timestamptz NOT NULL,
+  status text NOT NULL DEFAULT 'PENDING' CHECK (
+    status IN ('PENDING', 'SENDING', 'SENT', 'FAILED', 'SKIPPED', 'CANCELLED')
+  ),
+  attempts integer NOT NULL DEFAULT 0,
+  locked_until timestamptz,
+  last_error text,
+  provider_message_id text,
+  sent_at timestamptz,
+  dedupe_key text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS reminder_outbox_due_idx ON reminder_outbox (status, scheduled_for);
+CREATE INDEX IF NOT EXISTS reminder_outbox_obligation_idx ON reminder_outbox (obligation_id);
+
+ALTER TABLE reminder_outbox ENABLE ROW LEVEL SECURITY;
+ALTER TABLE reminder_outbox FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS reminder_outbox_workspace ON reminder_outbox;
+CREATE POLICY reminder_outbox_workspace ON reminder_outbox
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  );
+
+CREATE TABLE IF NOT EXISTS fee_entries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  entry_type text NOT NULL CHECK (entry_type IN ('TIME', 'FIXED_FEE', 'DISBURSEMENT')),
+  description text NOT NULL,
+  work_date date NOT NULL,
+  minutes integer CHECK (minutes IS NULL OR minutes > 0),
+  hourly_rate_minor bigint CHECK (hourly_rate_minor IS NULL OR hourly_rate_minor >= 0),
+  amount_minor bigint NOT NULL CHECK (amount_minor >= 0),
+  currency text NOT NULL,
+  billable boolean NOT NULL DEFAULT true,
+  receipt_document_version_id uuid REFERENCES document_versions(id),
+  status text NOT NULL DEFAULT 'UNBILLED' CHECK (status IN ('UNBILLED', 'INVOICED', 'PAID', 'WRITTEN_OFF')),
+  invoice_reference text,
+  status_note text,
+  recorded_by_user_id uuid NOT NULL REFERENCES users(id),
+  status_changed_by_user_id uuid REFERENCES users(id),
+  status_changed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((entry_type = 'TIME') = (minutes IS NOT NULL AND hourly_rate_minor IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS fee_entries_matter_idx ON fee_entries (matter_id, status);
+
+ALTER TABLE fee_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fee_entries FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS fee_entries_workspace ON fee_entries;
+CREATE POLICY fee_entries_workspace ON fee_entries
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+-- Fee amounts are a ledger: once recorded only status fields may change.
+CREATE OR REPLACE FUNCTION fee_entries_guard_update()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+     OR NEW.matter_id IS DISTINCT FROM OLD.matter_id
+     OR NEW.entry_type IS DISTINCT FROM OLD.entry_type
+     OR NEW.description IS DISTINCT FROM OLD.description
+     OR NEW.work_date IS DISTINCT FROM OLD.work_date
+     OR NEW.minutes IS DISTINCT FROM OLD.minutes
+     OR NEW.hourly_rate_minor IS DISTINCT FROM OLD.hourly_rate_minor
+     OR NEW.amount_minor IS DISTINCT FROM OLD.amount_minor
+     OR NEW.currency IS DISTINCT FROM OLD.currency
+     OR NEW.recorded_by_user_id IS DISTINCT FROM OLD.recorded_by_user_id
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'FEE_ENTRY_IMMUTABLE: only status fields of a fee entry can change';
+  END IF;
+  IF OLD.status IN ('PAID', 'WRITTEN_OFF') AND NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'FEE_ENTRY_FINAL: % entries cannot change status', OLD.status;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS fee_entries_guard_update ON fee_entries;
+CREATE TRIGGER fee_entries_guard_update BEFORE UPDATE ON fee_entries
+  FOR EACH ROW EXECUTE FUNCTION fee_entries_guard_update();
+
+-- ---------------------------------------------------------------------------
+-- System sweep functions. They run across tenants on purpose (the reminder
+-- worker has no user session) and touch only obligations / reminder_outbox.
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION legalos_mark_overdue_obligations(p_now timestamptz)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_count integer;
+BEGIN
+  WITH flipped AS (
+    UPDATE obligations o
+       SET status = 'OVERDUE', updated_at = p_now
+     WHERE o.status = 'ACTIVE' AND o.due_date < p_now
+    RETURNING o.id, o.tenant_id, o.matter_id, o.title, o.due_date, o.reminder_channels,
+              COALESCE(o.responsible_user_id, o.created_by_user_id) AS recipient_id
+  ),
+  cancelled AS (
+    UPDATE reminder_outbox r
+       SET status = 'CANCELLED', last_error = 'SUPERSEDED_BY_OVERDUE_NOTICE'
+      FROM flipped f
+     WHERE r.obligation_id = f.id AND r.status = 'PENDING' AND r.kind = 'UPCOMING'
+    RETURNING r.id
+  ),
+  queued AS (
+    INSERT INTO reminder_outbox (
+      tenant_id, matter_id, obligation_id, channel, kind, offset_days,
+      recipient_user_id, recipient_address, subject, body, scheduled_for,
+      status, last_error, dedupe_key
+    )
+    SELECT f.tenant_id, f.matter_id, f.id, ch, 'OVERDUE', NULL,
+           f.recipient_id, addr.value,
+           'OVERDUE: ' || f.title || ' [' || m.reference_code || ']',
+           'LegalOS: "' || f.title || '" on matter ' || m.reference_code || ' was due '
+             || to_char(f.due_date AT TIME ZONE 'Africa/Lagos', 'DD Mon YYYY')
+             || ' and is now overdue. Mark it fulfilled or reschedule it in LegalOS.',
+           p_now,
+           CASE WHEN addr.value IS NULL THEN 'SKIPPED' ELSE 'PENDING' END,
+           CASE WHEN addr.value IS NULL THEN 'NO_PHONE_ON_FILE' ELSE NULL END,
+           f.id::text || ':OVERDUE:' || ch || ':' || extract(epoch FROM f.due_date)::bigint::text
+      FROM flipped f
+      JOIN users u ON u.id = f.recipient_id
+      JOIN matters m ON m.id = f.matter_id
+      CROSS JOIN LATERAL unnest(f.reminder_channels) AS ch
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN ch = 'EMAIL' THEN u.email ELSE u.phone_e164 END AS value
+      ) addr
+    ON CONFLICT (dedupe_key) DO NOTHING
+    RETURNING id
+  )
+  SELECT count(*) INTO v_count FROM flipped;
+  RETURN v_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION legalos_claim_due_reminders(
+  p_now timestamptz,
+  p_limit integer,
+  p_lease_seconds integer
+)
+RETURNS SETOF reminder_outbox
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  -- Never deliver to someone who has since lost access, or for a closed obligation.
+  UPDATE reminder_outbox r
+     SET status = 'CANCELLED', last_error = 'RECIPIENT_OR_OBLIGATION_NO_LONGER_ELIGIBLE'
+   WHERE r.status = 'PENDING'
+     AND r.scheduled_for <= p_now
+     AND (
+       NOT EXISTS (
+         SELECT 1 FROM tenant_members tm
+          WHERE tm.tenant_id = r.tenant_id AND tm.user_id = r.recipient_user_id AND tm.is_active
+       )
+       OR EXISTS (
+         SELECT 1 FROM matter_ethical_walls w
+          WHERE w.matter_id = r.matter_id AND w.excluded_user_id = r.recipient_user_id
+       )
+       OR EXISTS (
+         SELECT 1 FROM obligations o
+          WHERE o.id = r.obligation_id AND o.status IN ('FULFILLED', 'CANCELLED')
+       )
+     );
+
+  RETURN QUERY
+  UPDATE reminder_outbox r
+     SET status = 'SENDING',
+         attempts = r.attempts + 1,
+         locked_until = p_now + make_interval(secs => p_lease_seconds)
+   WHERE r.id IN (
+     SELECT c.id FROM reminder_outbox c
+      WHERE (c.status = 'PENDING' AND c.scheduled_for <= p_now)
+         OR (c.status = 'SENDING' AND c.locked_until < p_now)
+      ORDER BY c.scheduled_for
+      LIMIT p_limit
+      FOR UPDATE SKIP LOCKED
+   )
+  RETURNING r.*;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION legalos_complete_reminder(
+  p_id uuid,
+  p_ok boolean,
+  p_provider_message_id text,
+  p_error text,
+  p_max_attempts integer,
+  p_retry_at timestamptz
+)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_status text;
+BEGIN
+  UPDATE reminder_outbox r
+     SET status = CASE
+                    WHEN p_ok THEN 'SENT'
+                    WHEN r.attempts >= p_max_attempts THEN 'FAILED'
+                    ELSE 'PENDING'
+                  END,
+         sent_at = CASE WHEN p_ok THEN now() ELSE r.sent_at END,
+         provider_message_id = COALESCE(p_provider_message_id, r.provider_message_id),
+         last_error = CASE WHEN p_ok THEN NULL ELSE left(p_error, 500) END,
+         scheduled_for = CASE WHEN p_ok THEN r.scheduled_for ELSE p_retry_at END,
+         locked_until = NULL
+   WHERE r.id = p_id AND r.status = 'SENDING'
+  RETURNING r.status INTO v_status;
+  RETURN v_status;
+END;
+$$;
+`;
+
+/**
+ * Contracts module: firm templates and the contracts register.
+ * SYSTEM mode (tenant-bound, no user) is used only by the contract lifecycle
+ * worker for expiry and auto-renewal.
+ */
+export const LEGALOS_CONTRACTS_SQL = `
+CREATE TABLE IF NOT EXISTS contract_templates (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  contract_type text NOT NULL,
+  description text,
+  body text NOT NULL,
+  placeholders text[] NOT NULL DEFAULT '{}'::text[],
+  version integer NOT NULL DEFAULT 1,
+  supersedes_template_id uuid REFERENCES contract_templates(id),
+  is_active boolean NOT NULL DEFAULT true,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS contract_templates_tenant_idx ON contract_templates (tenant_id, is_active);
+
+ALTER TABLE contract_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contract_templates FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS contract_templates_tenant ON contract_templates;
+CREATE POLICY contract_templates_tenant ON contract_templates
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+CREATE TABLE IF NOT EXISTS contracts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  contract_type text NOT NULL,
+  counterparty_name text NOT NULL,
+  status text NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'ACTIVE', 'EXPIRED', 'TERMINATED')),
+  template_id uuid REFERENCES contract_templates(id),
+  document_id uuid REFERENCES documents(id),
+  owner_user_id uuid NOT NULL REFERENCES users(id),
+  effective_date date,
+  expiry_date date,
+  auto_renews boolean NOT NULL DEFAULT false,
+  renewal_term_months integer CHECK (renewal_term_months IS NULL OR renewal_term_months BETWEEN 1 AND 120),
+  notice_period_days integer CHECK (notice_period_days IS NULL OR notice_period_days BETWEEN 0 AND 730),
+  renewal_count integer NOT NULL DEFAULT 0,
+  contract_value_minor bigint CHECK (contract_value_minor IS NULL OR contract_value_minor >= 0),
+  currency text NOT NULL,
+  governing_law text,
+  alert_offsets_days integer[] NOT NULL DEFAULT ARRAY[90, 30, 7],
+  key_terms_status text NOT NULL DEFAULT 'NONE' CHECK (
+    key_terms_status IN ('NONE', 'PENDING_REVIEW', 'VERIFIED', 'EDITED_AND_VERIFIED', 'REJECTED')
+  ),
+  proposed_key_terms jsonb,
+  verified_key_terms jsonb,
+  key_terms_reviewed_by_user_id uuid REFERENCES users(id),
+  key_terms_reviewed_at timestamptz,
+  expiry_obligation_id uuid REFERENCES obligations(id),
+  notice_obligation_id uuid REFERENCES obligations(id),
+  status_note text,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (expiry_date IS NULL OR effective_date IS NULL OR expiry_date >= effective_date)
+);
+CREATE INDEX IF NOT EXISTS contracts_register_idx ON contracts (tenant_id, status, expiry_date);
+CREATE INDEX IF NOT EXISTS contracts_matter_idx ON contracts (matter_id);
+
+ALTER TABLE contracts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contracts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS contracts_workspace ON contracts;
+CREATE POLICY contracts_workspace ON contracts
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  );
 `;

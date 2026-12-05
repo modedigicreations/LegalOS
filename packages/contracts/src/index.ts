@@ -85,6 +85,11 @@ export const PermissionSchema = z.enum([
   'portal_intake:review',
   'audit:read',
   'audit:verify',
+  'fee:record',
+  'fee:read',
+  'fee:manage',
+  'contract_template:manage',
+  'contract:approve',
 ]);
 export type Permission = z.infer<typeof PermissionSchema>;
 
@@ -109,6 +114,11 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'portal_intake:review',
     'audit:read',
     'audit:verify',
+    'fee:record',
+    'fee:read',
+    'fee:manage',
+    'contract_template:manage',
+    'contract:approve',
   ],
   LAWYER: [
     'matter:create',
@@ -126,6 +136,10 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'payment_stage:verify',
     'portal_intake:review',
     'audit:read',
+    'fee:record',
+    'fee:read',
+    'contract_template:manage',
+    'contract:approve',
   ],
   PARALEGAL: [
     'matter:read',
@@ -134,6 +148,7 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'vault:read',
     'task:manage',
     'obligation:manage',
+    'fee:record',
   ],
   COMPLIANCE_OFFICER: [
     'matter:create',
@@ -147,6 +162,7 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'milestone:verify',
     'audit:read',
     'audit:verify',
+    'fee:record',
   ],
   FINANCE: [
     'matter:read',
@@ -154,6 +170,8 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'payment_stage:manage',
     'payment_stage:verify',
     'audit:read',
+    'fee:read',
+    'fee:manage',
   ],
 };
 
@@ -214,6 +232,7 @@ export const DocumentCategorySchema = z.enum([
   'CORRESPONDENCE',
   'IDENTITY_KYC',
   'COURT_PROCESS',
+  'COMMERCIAL_CONTRACT',
   'OTHER',
 ]);
 export type DocumentCategory = z.infer<typeof DocumentCategorySchema>;
@@ -574,3 +593,279 @@ export const CreateCrossModuleLinkSchema = z.object({
 export type CreateCrossModuleLinkInput = z.infer<
   typeof CreateCrossModuleLinkSchema
 >;
+
+// ============================================================================
+// OBLIGATION & DEADLINE ENGINE
+// ============================================================================
+
+export const ObligationTypeSchema = z.enum([
+  'FILING',
+  'RENEWAL',
+  'PAYMENT_TERM',
+  'DELIVERABLE',
+  'CONSENT_EXPIRY',
+  'HEARING_DATE',
+]);
+export type ObligationType = z.infer<typeof ObligationTypeSchema>;
+
+export const ObligationStatusSchema = z.enum(['ACTIVE', 'FULFILLED', 'OVERDUE', 'CANCELLED']);
+export type ObligationStatus = z.infer<typeof ObligationStatusSchema>;
+
+/** Days before the due date on which reminders go out. */
+export const DEFAULT_REMINDER_OFFSETS_DAYS = [30, 7, 1] as const;
+
+const ReminderOffsetsSchema = z
+  .array(z.number().int().min(0).max(365))
+  .min(1)
+  .max(6)
+  .transform((v) => [...new Set(v)].sort((a, b) => b - a));
+
+export const CreateObligationSchema = z.object({
+  title: z.string().min(2).max(200),
+  description: z.string().max(2000).optional(),
+  obligationType: ObligationTypeSchema,
+  dueDateIso: IsoTimestampSchema,
+  reminderChannels: z.array(ReminderChannelSchema).min(1).max(3).default(['EMAIL']),
+  reminderOffsetsDays: ReminderOffsetsSchema.default([...DEFAULT_REMINDER_OFFSETS_DAYS]),
+  responsibleUserId: z.string().uuid().optional(),
+  evidenceDocumentVersionId: z.string().uuid().optional(),
+});
+export type CreateObligationInput = z.infer<typeof CreateObligationSchema>;
+
+export const UpdateObligationSchema = z
+  .object({
+    title: z.string().min(2).max(200).optional(),
+    description: z.string().max(2000).optional(),
+    dueDateIso: IsoTimestampSchema.optional(),
+    reminderChannels: z.array(ReminderChannelSchema).min(1).max(3).optional(),
+    reminderOffsetsDays: ReminderOffsetsSchema.optional(),
+    responsibleUserId: z.string().uuid().optional(),
+  })
+  .refine((v) => Object.values(v).some((x) => x !== undefined), {
+    message: 'Provide at least one field to change.',
+  });
+export type UpdateObligationInput = z.infer<typeof UpdateObligationSchema>;
+
+export const FulfilObligationSchema = z.object({
+  evidenceDocumentVersionId: z.string().uuid().optional(),
+  note: z.string().max(1000).optional(),
+});
+
+export const CancelObligationSchema = z.object({
+  reason: z.string().min(5).max(500),
+});
+
+export const ListObligationsQuerySchema = z.object({
+  status: ObligationStatusSchema.optional(),
+  dueWithinDays: z.coerce.number().int().min(0).max(3650).optional(),
+  matterId: z.string().uuid().optional(),
+});
+
+export const UpdateContactPhoneSchema = z.object({
+  /** E.164, e.g. +2348031234567. Used for SMS / WhatsApp reminders. */
+  phoneE164: z
+    .string()
+    .transform((v) => v.replace(/[\s()-]/g, ''))
+    .pipe(z.string().regex(/^\+[1-9]\d{9,14}$/, 'Phone must be in international format, e.g. +2348031234567.'))
+    .nullable(),
+});
+
+// ============================================================================
+// FEES
+// ============================================================================
+
+export const FeeEntryTypeSchema = z.enum(['TIME', 'FIXED_FEE', 'DISBURSEMENT']);
+export type FeeEntryType = z.infer<typeof FeeEntryTypeSchema>;
+
+export const FeeStatusSchema = z.enum(['UNBILLED', 'INVOICED', 'PAID', 'WRITTEN_OFF']);
+export type FeeStatus = z.infer<typeof FeeStatusSchema>;
+
+const FeeCommonSchema = z.object({
+  description: z.string().min(2).max(500),
+  workDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.'),
+  billable: z.boolean().default(true),
+});
+
+export const RecordFeeEntrySchema = z.discriminatedUnion('entryType', [
+  FeeCommonSchema.extend({
+    entryType: z.literal('TIME'),
+    minutes: z.number().int().min(1).max(24 * 60),
+    hourlyRateMinor: z.number().int().min(0).max(1_000_000_000_00),
+  }),
+  FeeCommonSchema.extend({
+    entryType: z.literal('FIXED_FEE'),
+    amountMinor: z.number().int().min(0).max(1_000_000_000_000_00),
+  }),
+  FeeCommonSchema.extend({
+    entryType: z.literal('DISBURSEMENT'),
+    amountMinor: z.number().int().min(0).max(1_000_000_000_000_00),
+    receiptDocumentVersionId: z.string().uuid().optional(),
+  }),
+]);
+export type RecordFeeEntryInput = z.infer<typeof RecordFeeEntrySchema>;
+
+export const UpdateFeeStatusSchema = z.object({
+  status: FeeStatusSchema,
+  invoiceReference: z.string().min(1).max(80).optional(),
+  note: z.string().max(500).optional(),
+});
+
+/** Allowed fee status moves. PAID and WRITTEN_OFF are final. */
+export const FEE_STATUS_TRANSITIONS: Record<FeeStatus, readonly FeeStatus[]> = {
+  UNBILLED: ['INVOICED', 'WRITTEN_OFF'],
+  INVOICED: ['PAID', 'WRITTEN_OFF', 'UNBILLED'],
+  PAID: [],
+  WRITTEN_OFF: [],
+};
+
+/** Time value in minor units, rounded half-up to the nearest minor unit. */
+export function computeTimeFeeMinor(minutes: number, hourlyRateMinor: number): number {
+  return Math.round((minutes * hourlyRateMinor) / 60);
+}
+
+// ============================================================================
+// CONTRACTS MODULE
+// ============================================================================
+
+export const ContractTypeSchema = z.enum([
+  'NDA',
+  'SERVICE_AGREEMENT',
+  'SUPPLY_AGREEMENT',
+  'LEASE',
+  'SALE_AGREEMENT',
+  'EMPLOYMENT',
+  'LOAN_AGREEMENT',
+  'FACILITY_MANAGEMENT',
+  'PARTNERSHIP',
+  'OTHER',
+]);
+export type ContractType = z.infer<typeof ContractTypeSchema>;
+
+export const ContractStatusSchema = z.enum(['DRAFT', 'ACTIVE', 'EXPIRED', 'TERMINATED']);
+export type ContractStatus = z.infer<typeof ContractStatusSchema>;
+
+const IsoDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.')
+  .refine((v) => !Number.isNaN(Date.parse(`${v}T00:00:00Z`)), 'Invalid date.');
+
+const PLACEHOLDER_RE = /\{\{\s*([a-zA-Z][a-zA-Z0-9_]{0,40})\s*\}\}/g;
+
+/** Distinct placeholder names in a template body, in first-seen order. */
+export function extractTemplatePlaceholders(body: string): string[] {
+  const seen: string[] = [];
+  for (const m of body.matchAll(PLACEHOLDER_RE)) {
+    const name = m[1]!;
+    if (!seen.includes(name)) seen.push(name);
+  }
+  return seen;
+}
+
+/** Fills {{placeholders}}. Throws listing every placeholder without a value. */
+export function renderContractTemplate(body: string, values: Record<string, string>): string {
+  const missing = extractTemplatePlaceholders(body).filter(
+    (name) => !Object.prototype.hasOwnProperty.call(values, name) || values[name]!.trim() === '',
+  );
+  if (missing.length > 0) {
+    throw new Error(`MISSING_TEMPLATE_VALUES: ${missing.join(', ')}`);
+  }
+  return body.replace(PLACEHOLDER_RE, (_all, name: string) => values[name]!);
+}
+
+export const CreateContractTemplateSchema = z.object({
+  name: z.string().min(2).max(160),
+  contractType: ContractTypeSchema,
+  description: z.string().max(1000).optional(),
+  body: z.string().min(20).max(200_000),
+});
+
+export const NewContractTemplateVersionSchema = z.object({
+  body: z.string().min(20).max(200_000),
+  description: z.string().max(1000).optional(),
+});
+
+const AlertOffsetsSchema = z
+  .array(z.number().int().min(0).max(365))
+  .min(1)
+  .max(6)
+  .transform((v) => [...new Set(v)].sort((a, b) => b - a));
+
+const ContractTermsShape = {
+  effectiveDate: IsoDateSchema.optional(),
+  expiryDate: IsoDateSchema.optional(),
+  autoRenews: z.boolean().optional(),
+  renewalTermMonths: z.number().int().min(1).max(120).optional(),
+  noticePeriodDays: z.number().int().min(0).max(730).optional(),
+  contractValueMinor: z.number().int().min(0).optional(),
+  governingLaw: z.string().max(120).optional(),
+};
+
+export const CreateContractSchema = z.object({
+  title: z.string().min(2).max(200),
+  contractType: ContractTypeSchema,
+  counterpartyName: z.string().min(2).max(200),
+  documentId: z.string().uuid().optional(),
+  ownerUserId: z.string().uuid().optional(),
+  alertOffsetsDays: AlertOffsetsSchema.optional(),
+  ...ContractTermsShape,
+});
+export type CreateContractInput = z.infer<typeof CreateContractSchema>;
+
+export const CreateContractFromTemplateSchema = z.object({
+  templateId: z.string().uuid(),
+  title: z.string().min(2).max(200),
+  counterpartyName: z.string().min(2).max(200),
+  values: z.record(z.string().max(2000)).default({}),
+  ownerUserId: z.string().uuid().optional(),
+  ...ContractTermsShape,
+});
+
+export const UpdateContractSchema = z
+  .object({
+    title: z.string().min(2).max(200).optional(),
+    counterpartyName: z.string().min(2).max(200).optional(),
+    documentId: z.string().uuid().optional(),
+    ownerUserId: z.string().uuid().optional(),
+    alertOffsetsDays: AlertOffsetsSchema.optional(),
+    ...ContractTermsShape,
+  })
+  .refine((v) => Object.values(v).some((x) => x !== undefined), {
+    message: 'Provide at least one field to change.',
+  });
+
+export const TerminateContractSchema = z.object({
+  reason: z.string().min(5).max(500),
+});
+
+export const ExtractContractKeyTermsSchema = z.object({
+  /** Text of the contract when the vault copy is not plain text (e.g. OCR output). */
+  extractedText: z.string().min(20).max(500_000).optional(),
+});
+
+export const ReviewContractKeyTermsSchema = z.object({
+  decision: z.enum(['VERIFIED', 'EDITED_AND_VERIFIED', 'REJECTED']),
+  approved: z.object(ContractTermsShape).partial().optional(),
+  reviewerNotes: z.string().max(1000).optional(),
+});
+
+export const ListContractsQuerySchema = z.object({
+  status: ContractStatusSchema.optional(),
+  contractType: ContractTypeSchema.optional(),
+  expiringWithinDays: z.coerce.number().int().min(0).max(3650).optional(),
+  matterId: z.string().uuid().optional(),
+});
+
+/** AI proposal for a contract's key terms. Never applied until a human verifies it. */
+export interface ProposedContractKeyTerms {
+  parties: string[];
+  effectiveDate: string | null;
+  expiryDate: string | null;
+  termMonths: number | null;
+  autoRenews: boolean | null;
+  renewalTermMonths: number | null;
+  noticePeriodDays: number | null;
+  governingLaw: string | null;
+  contractValueMinor: number | null;
+  currency: string | null;
+  citations: Array<{ field: string; excerpt: string }>;
+}

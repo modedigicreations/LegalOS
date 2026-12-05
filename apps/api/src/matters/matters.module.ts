@@ -23,6 +23,7 @@ import {
   CreateMatterSchema,
   CreateMilestoneSchema,
   CreatePaymentStageSchema,
+  DEFAULT_REMINDER_OFFSETS_DAYS,
   DocumentCategorySchema,
   EthicalWallRuleSchema,
   LEGALOS_NON_RELIANCE_DISCLAIMER,
@@ -54,6 +55,7 @@ import {
   RequirePermissions,
   type WorkspaceClaims,
 } from '../security/security.module.js';
+import { scheduleObligationReminders } from '../obligations/reminder-schedule.js';
 
 const AddTeamMemberSchema = z.object({
   userId: z.string().uuid(),
@@ -86,6 +88,17 @@ const ReviewPortalIntakeSchema = z.object({
     .array(PartyRoleSchema)
     .default(['CLIENT', 'BUYER', 'SELLER']),
 });
+
+/** Allowed cross-module handoffs (LegalOS spec: cross-module flows). */
+const CROSS_MODULE_FLOWS: Record<
+  'PROPERTY_TO_CONTRACTS' | 'CONTRACTS_TO_LITIGATION' | 'CONTRACTS_COMPLIANCE_SYNC' | 'COMPLIANCE_TO_PROPERTY',
+  { from: string; to: string }
+> = {
+  PROPERTY_TO_CONTRACTS: { from: 'PROPERTY', to: 'CONTRACTS' },
+  CONTRACTS_TO_LITIGATION: { from: 'CONTRACTS', to: 'LITIGATION' },
+  CONTRACTS_COMPLIANCE_SYNC: { from: 'CONTRACTS', to: 'COMPLIANCE' },
+  COMPLIANCE_TO_PROPERTY: { from: 'COMPLIANCE', to: 'PROPERTY' },
+};
 
 @Injectable()
 export class MattersService {
@@ -557,6 +570,13 @@ export class MattersService {
           [matterId, parsed.data.excludedUserId],
         );
 
+        // Walled-off staff stop receiving deadline reminders for this matter.
+        await client.query(
+          `UPDATE reminder_outbox SET status = 'CANCELLED', last_error = 'RECIPIENT_WALLED_OFF'
+            WHERE matter_id = $1 AND recipient_user_id = $2 AND status = 'PENDING'`,
+          [matterId, parsed.data.excludedUserId],
+        );
+
         await this.audit.appendEvent(client, {
           tenantId: actor.tenantId,
           matterId,
@@ -751,6 +771,30 @@ export class MattersService {
     );
   }
 
+  /**
+   * Sharing anything with portal parties needs party_visibility:grant. When the
+   * caller asked for it explicitly they get a 403; when it came from a schema
+   * default the item is quietly kept internal.
+   */
+  private resolveVisibilityForActor(
+    actor: WorkspaceClaims,
+    rawBody: unknown,
+    scope: 'INTERNAL_ONLY' | 'ALL_PORTAL_PARTIES' | 'SELECTED_PARTY_ROLES',
+    roles: string[],
+  ): { scope: 'INTERNAL_ONLY' | 'ALL_PORTAL_PARTIES' | 'SELECTED_PARTY_ROLES'; roles: string[] } {
+    const shares = scope === 'ALL_PORTAL_PARTIES' || (scope === 'SELECTED_PARTY_ROLES' && roles.length > 0);
+    if (!shares || hasStaffPermission(actor.staffRole, 'party_visibility:grant')) {
+      return { scope, roles };
+    }
+    const body = (rawBody ?? {}) as Record<string, unknown>;
+    if ('visibilityScope' in body || 'visibleToPartyRoles' in body) {
+      throw new ForbiddenException(
+        `Role ${actor.staffRole} lacks required permission: party_visibility:grant`,
+      );
+    }
+    return { scope: scope === 'SELECTED_PARTY_ROLES' ? scope : 'INTERNAL_ONLY', roles: [] };
+  }
+
   async uploadVaultDocument(
     actor: WorkspaceClaims,
     matterId: string,
@@ -761,6 +805,14 @@ export class MattersService {
       throw new BadRequestException(parsed.error.flatten());
     }
     const input = parsed.data;
+    const visibility = input.parentDocumentId
+      ? { scope: input.visibilityScope, roles: input.visibleToPartyRoles as string[] }
+      : this.resolveVisibilityForActor(
+          actor,
+          rawBody,
+          input.visibilityScope,
+          input.visibleToPartyRoles,
+        );
     const bytes = Buffer.from(input.contentBase64, 'base64');
 
     try {
@@ -788,6 +840,20 @@ export class MattersService {
           throw new NotFoundException('Matter not found or access denied.');
         }
 
+        // Lock the parent row first so concurrent new versions serialise on
+        // current_version_no, and so a bad parent fails before any vault write.
+        let lockedParentVersionNo: number | null = null;
+        if (input.parentDocumentId) {
+          const lockRes = await client.query<{ current_version_no: number }>(
+            'SELECT current_version_no FROM documents WHERE id = $1 AND matter_id = $2 FOR UPDATE',
+            [input.parentDocumentId, matterId],
+          );
+          if (!lockRes.rows[0]) {
+            throw new NotFoundException('Parent document not found in Matter.');
+          }
+          lockedParentVersionNo = lockRes.rows[0].current_version_no;
+        }
+
         const versionId = randomUUID();
         const stored = await this.infra.vault.writeImmutableOriginal({
           tenantId: actor.tenantId,
@@ -808,14 +874,7 @@ export class MattersService {
         let parentVersionId: string | null = null;
 
         if (documentId) {
-          const docRes = await client.query<{ current_version_no: number }>(
-            'SELECT current_version_no FROM documents WHERE id = $1 AND matter_id = $2',
-            [documentId, matterId],
-          );
-          if (!docRes.rows[0]) {
-            throw new NotFoundException('Parent document not found in Matter.');
-          }
-          versionNo = docRes.rows[0].current_version_no + 1;
+          versionNo = (lockedParentVersionNo ?? 0) + 1;
 
           const prevVer = await client.query<{ id: string }>(
             'SELECT id FROM document_versions WHERE document_id = $1 ORDER BY version_no DESC LIMIT 1',
@@ -839,8 +898,8 @@ export class MattersService {
               matterId,
               input.title,
               input.category,
-              input.visibilityScope,
-              input.visibleToPartyRoles,
+              visibility.scope,
+              visibility.roles,
               actor.sub,
             ],
           );
@@ -1163,13 +1222,20 @@ export class MattersService {
             [finalCategory, aiRow.document_id],
           );
 
+          const matterRefRes = await client.query<{ reference_code: string }>(
+            'SELECT reference_code FROM matters WHERE id = $1',
+            [matterId],
+          );
+          const matterReference = matterRefRes.rows[0]?.reference_code ?? matterId;
           for (const ob of obligationsToMaterialize) {
+            const obDue = new Date(ob.dueDateIso);
             const obRes = await client.query<{ id: string }>(
               `INSERT INTO obligations (
                 tenant_id, matter_id, source_ai_extraction_id, title,
                 obligation_type, due_date, reminder_channels,
-                evidence_document_version_id, verified_human_origin, created_by_user_id
-              ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$7,$8,true,$9)
+                evidence_document_version_id, verified_human_origin, created_by_user_id,
+                responsible_user_id, status
+              ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$7,$8,true,$9,$9,$10)
               RETURNING id`,
               [
                 actor.tenantId,
@@ -1181,14 +1247,23 @@ export class MattersService {
                 ob.reminderChannels,
                 aiRow.document_version_id,
                 actor.sub,
+                obDue.getTime() < Date.now() ? 'OVERDUE' : 'ACTIVE',
               ],
             );
             createdObligationIds.push(obRes.rows[0]!.id);
 
-            await this.infra.notifications.sendObligationReminder({
+            // Reminders go into the durable outbox in this same transaction;
+            // the reminder worker delivers them after commit.
+            await scheduleObligationReminders(client, {
+              tenantId: actor.tenantId,
+              matterId,
+              matterReference,
+              obligationId: obRes.rows[0]!.id,
+              title: ob.title,
+              dueDate: obDue,
               channels: ob.reminderChannels,
-              recipient: actor.email,
-              subject: `[LegalOS Verified Obligation Armed] ${ob.title}`,
+              offsetsDays: [...DEFAULT_REMINDER_OFFSETS_DAYS],
+              recipientUserId: actor.sub,
             });
           }
 
@@ -1241,6 +1316,14 @@ export class MattersService {
       throw new BadRequestException(parsed.error.flatten());
     }
     const input = parsed.data;
+    if (input.visibilityScope !== undefined || input.visibleToPartyRoles !== undefined) {
+      this.resolveVisibilityForActor(
+        actor,
+        rawBody,
+        input.visibilityScope ?? 'SELECTED_PARTY_ROLES',
+        input.visibleToPartyRoles ?? [],
+      );
+    }
 
     return withWorkspaceContext(
       this.db.pool,
@@ -1342,6 +1425,12 @@ export class MattersService {
       throw new BadRequestException(parsed.error.flatten());
     }
     const input = parsed.data;
+    const visibility = this.resolveVisibilityForActor(
+      actor,
+      rawBody,
+      input.visibilityScope,
+      input.visibleToPartyRoles,
+    );
 
     return withWorkspaceContext(
       this.db.pool,
@@ -1368,8 +1457,8 @@ export class MattersService {
             input.description ?? null,
             input.sequenceOrder,
             input.dueDateIso ?? null,
-            input.visibilityScope,
-            input.visibleToPartyRoles,
+            visibility.scope,
+            visibility.roles,
           ],
         );
         return { milestoneId: res.rows[0]!.id };
@@ -1416,7 +1505,7 @@ export class MattersService {
                verification_notes = $2,
                verified_by_user_id = $3,
                verified_at = now()
-           WHERE id = $4 AND matter_id = $5
+           WHERE id = $4 AND matter_id = $5 AND status <> 'VERIFIED'
            RETURNING id, title, visibility_scope, visible_to_party_roles`,
           [
             input.evidenceDocumentVersionId,
@@ -1428,6 +1517,15 @@ export class MattersService {
         );
         const ms = msRes.rows[0];
         if (!ms) {
+          const exists = await client.query(
+            'SELECT 1 FROM milestones WHERE id = $1 AND matter_id = $2',
+            [milestoneId, matterId],
+          );
+          if (exists.rows.length > 0) {
+            throw new ConflictException(
+              'MILESTONE_ALREADY_VERIFIED: This milestone was already verified; its evidence cannot be replaced.',
+            );
+          }
           throw new NotFoundException('Milestone not found.');
         }
 
@@ -1515,6 +1613,12 @@ export class MattersService {
       throw new BadRequestException(parsed.error.flatten());
     }
     const input = parsed.data;
+    const stageVisibility = this.resolveVisibilityForActor(
+      actor,
+      rawBody,
+      'SELECTED_PARTY_ROLES',
+      input.visibleToPartyRoles,
+    );
     const wrappedDek = await this.getTenantWrappedDek(actor.tenantId);
 
     const encryptedEscrow = input.escrowOrAccountInstructions
@@ -1564,7 +1668,7 @@ export class MattersService {
             encryptedEscrow,
             input.prerequisiteMilestoneIds,
             gate.effectiveStatus,
-            input.visibleToPartyRoles,
+            stageVisibility.roles,
           ],
         );
 
@@ -1614,11 +1718,16 @@ export class MattersService {
           status: PaymentStageStatus;
           prerequisite_milestone_ids: string[];
         }>(
-          'SELECT id, stage_name, status, prerequisite_milestone_ids FROM payment_stages WHERE id = $1 AND matter_id = $2',
+          'SELECT id, stage_name, status, prerequisite_milestone_ids FROM payment_stages WHERE id = $1 AND matter_id = $2 FOR UPDATE',
           [stageId, matterId],
         );
         const stage = stRes.rows[0];
         if (!stage) throw new NotFoundException('Payment stage not found.');
+        if (stage.status === 'LAWYER_VERIFIED') {
+          throw new ConflictException(
+            'PAYMENT_STAGE_ALREADY_VERIFIED: This tranche was already verified; its evidence cannot be replaced.',
+          );
+        }
 
         const msRes = await client.query<{ id: string; status: MilestoneStatus }>(
           'SELECT id, status FROM milestones WHERE matter_id = $1 AND id = ANY($2::uuid[])',
@@ -1939,11 +2048,23 @@ export class MattersService {
         const srcRes = await client.query<{
           jurisdiction: string;
           currency: string;
-        }>('SELECT jurisdiction, currency FROM matters WHERE id = $1', [
-          sourceMatterId,
-        ]);
+          module: string;
+          is_restricted: boolean;
+        }>(
+          'SELECT jurisdiction, currency, module, is_restricted FROM matters WHERE id = $1 FOR UPDATE',
+          [sourceMatterId],
+        );
         if (!srcRes.rows[0]) {
           throw new NotFoundException('Source matter not found.');
+        }
+        const expectedFlow = CROSS_MODULE_FLOWS[input.linkType];
+        if (
+          srcRes.rows[0].module !== expectedFlow.from ||
+          input.targetModule !== expectedFlow.to
+        ) {
+          throw new BadRequestException(
+            `INVALID_HANDOFF_FLOW: ${input.linkType} must go from ${expectedFlow.from} to ${expectedFlow.to}.`,
+          );
         }
 
         const dupRef = await client.query(
@@ -1959,8 +2080,8 @@ export class MattersService {
         const newMatterRes = await client.query<{ id: string }>(
           `INSERT INTO matters (
             tenant_id, reference_code, title, module, jurisdiction, currency,
-            lead_lawyer_user_id, created_by_user_id
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
+            is_restricted, lead_lawyer_user_id, created_by_user_id
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
           RETURNING id`,
           [
             actor.tenantId,
@@ -1969,6 +2090,7 @@ export class MattersService {
             input.targetModule,
             srcRes.rows[0].jurisdiction,
             srcRes.rows[0].currency,
+            srcRes.rows[0].is_restricted,
             actor.sub,
           ],
         );
@@ -1978,6 +2100,23 @@ export class MattersService {
           `INSERT INTO matter_team_members (matter_id, tenant_id, user_id, added_by_user_id)
            VALUES ($1,$2,$3,$3)`,
           [targetMatterId, actor.tenantId, actor.sub],
+        );
+
+        // The new matter inherits the source's confidentiality: same restricted
+        // team and every ethical wall, so a handoff never widens who can see it.
+        await client.query(
+          `INSERT INTO matter_team_members (matter_id, tenant_id, user_id, added_by_user_id)
+           SELECT $1, tenant_id, user_id, $3 FROM matter_team_members
+            WHERE matter_id = $2
+           ON CONFLICT (matter_id, user_id) DO NOTHING`,
+          [targetMatterId, sourceMatterId, actor.sub],
+        );
+        await client.query(
+          `INSERT INTO matter_ethical_walls (tenant_id, matter_id, excluded_user_id, reason, created_by_user_id)
+           SELECT tenant_id, $1, excluded_user_id, reason || ' (inherited via handoff)', $3
+             FROM matter_ethical_walls WHERE matter_id = $2
+           ON CONFLICT (matter_id, excluded_user_id) DO NOTHING`,
+          [targetMatterId, sourceMatterId, actor.sub],
         );
 
         // Carry over active parties seamlessly & re-bind encrypted PII to targetMatterId AAD!

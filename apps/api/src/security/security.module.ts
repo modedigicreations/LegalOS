@@ -55,6 +55,8 @@ export interface WorkspaceClaims {
   tenantId: string;
   staffRole: StaffRole;
   mfaEnabled: boolean;
+  /** JWT iat (seconds). */
+  issuedAt?: number;
 }
 
 export interface PortalClaims {
@@ -62,6 +64,8 @@ export interface PortalClaims {
   sub: string;
   email: string;
   mfaEnabled: boolean;
+  /** JWT iat (seconds). */
+  issuedAt?: number;
 }
 
 export type LegalOsAuthClaims = WorkspaceClaims | PortalClaims;
@@ -135,13 +139,73 @@ export class InfrastructureService {
 
     this.vault = new LocalWormVaultStorage({ vaultRoot, quarantineRoot });
     this.aiAnalyzer = new DeterministicZeroRetentionAiAnalyzer();
-    this.notifications = new PluggableNotificationDispatcher();
+    this.notifications = PluggableNotificationDispatcher.fromEnv(process.env);
   }
 }
 
 // ============================================================================
 // 3. CRYPTOGRAPHIC KEY, ENVELOPE ENCRYPTION & TOKEN SERVICE
 // ============================================================================
+
+const DEV_ACCESS_SECRET = 'dev-legalos-access-secret-minimum-64-characters-long-2026-secure';
+const DEV_STEPUP_SECRET = 'dev-legalos-stepup-secret-minimum-64-characters-long-2026-secure';
+const DEV_MASTER_KEK_HEX = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const DEV_AUDIT_HMAC_SECRET = 'dev-legalos-audit-hmac-secret-minimum-64-chars-tamper-evident';
+
+/**
+ * Resolves signing/encryption secrets. Outside production the development
+ * defaults fill gaps; in production every secret must be present, strong,
+ * distinct from the others and not a development default.
+ */
+export function resolveCryptoSecrets(
+  env: NodeJS.ProcessEnv,
+  isProd: boolean,
+): { access: string; stepUp: string; masterKekHex: string; auditHmac: string } {
+  const access = env.JWT_ACCESS_SECRET?.trim();
+  const stepUp = env.JWT_STEPUP_SECRET?.trim();
+  const kek = env.LEGALOS_MASTER_KEK_HEX?.trim();
+  const audit = env.AUDIT_HMAC_SECRET?.trim();
+
+  if (isProd) {
+    const problems: string[] = [];
+    const devValues = new Set([
+      DEV_ACCESS_SECRET,
+      DEV_STEPUP_SECRET,
+      DEV_MASTER_KEK_HEX,
+      DEV_AUDIT_HMAC_SECRET,
+    ]);
+    const checkSecret = (name: string, value: string | undefined) => {
+      if (!value) problems.push(`${name} is mandatory`);
+      else if (value.length < 32) problems.push(`${name} must be at least 32 characters`);
+      else if (devValues.has(value) || /^(dev|test|example|changeme)/i.test(value)) {
+        problems.push(`${name} must not be a development/example value`);
+      } else if (new Set(value).size < 10) problems.push(`${name} has too little entropy`);
+    };
+    checkSecret('JWT_ACCESS_SECRET', access);
+    checkSecret('JWT_STEPUP_SECRET', stepUp);
+    checkSecret('AUDIT_HMAC_SECRET', audit);
+    if (!kek) problems.push('LEGALOS_MASTER_KEK_HEX is mandatory');
+    else if (!/^[0-9a-fA-F]{64}$/.test(kek)) {
+      problems.push('LEGALOS_MASTER_KEK_HEX must be 64 hex characters (32 bytes)');
+    } else if (devValues.has(kek.toLowerCase()) || new Set(kek.toLowerCase()).size < 8) {
+      problems.push('LEGALOS_MASTER_KEK_HEX must not be a development or low-entropy key');
+    }
+    const distinct = [access, stepUp, audit].filter(Boolean);
+    if (new Set(distinct).size !== distinct.length) {
+      problems.push('JWT_ACCESS_SECRET, JWT_STEPUP_SECRET and AUDIT_HMAC_SECRET must all differ');
+    }
+    if (problems.length > 0) {
+      throw new Error(`Insecure production configuration: ${problems.join('; ')}.`);
+    }
+  }
+
+  return {
+    access: access || DEV_ACCESS_SECRET,
+    stepUp: stepUp || DEV_STEPUP_SECRET,
+    masterKekHex: kek || DEV_MASTER_KEK_HEX,
+    auditHmac: audit || DEV_AUDIT_HMAC_SECRET,
+  };
+}
 
 @Injectable()
 export class CryptoService {
@@ -152,37 +216,11 @@ export class CryptoService {
 
   constructor() {
     const isProd = process.env.NODE_ENV === 'production';
-
-    const rawAccess = process.env.JWT_ACCESS_SECRET?.trim();
-    if (!rawAccess && isProd) {
-      throw new Error('JWT_ACCESS_SECRET is mandatory in production.');
-    }
-    this.accessSecret = new TextEncoder().encode(
-      rawAccess ?? 'dev-legalos-access-secret-minimum-64-characters-long-2026-secure',
-    );
-
-    const rawStepUp = process.env.JWT_STEPUP_SECRET?.trim();
-    if (!rawStepUp && isProd) {
-      throw new Error('JWT_STEPUP_SECRET is mandatory in production.');
-    }
-    this.stepUpSecret = new TextEncoder().encode(
-      rawStepUp ?? 'dev-legalos-stepup-secret-minimum-64-characters-long-2026-secure',
-    );
-
-    const rawKek = process.env.LEGALOS_MASTER_KEK_HEX?.trim();
-    if (!rawKek && isProd) {
-      throw new Error('LEGALOS_MASTER_KEK_HEX is mandatory in production.');
-    }
-    this.masterKekHex =
-      rawKek ??
-      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-
-    const rawAudit = process.env.AUDIT_HMAC_SECRET?.trim();
-    if (!rawAudit && isProd) {
-      throw new Error('AUDIT_HMAC_SECRET is mandatory in production.');
-    }
-    this.auditHmacSecret =
-      rawAudit ?? 'dev-legalos-audit-hmac-secret-minimum-64-chars-tamper-evident';
+    const secrets = resolveCryptoSecrets(process.env, isProd);
+    this.accessSecret = new TextEncoder().encode(secrets.access);
+    this.stepUpSecret = new TextEncoder().encode(secrets.stepUp);
+    this.masterKekHex = secrets.masterKekHex;
+    this.auditHmacSecret = secrets.auditHmac;
   }
 
   createTenantWrappedDek(tenantId: string): string {
@@ -264,6 +302,7 @@ export class CryptoService {
         tenantId: String(payload.tenantId),
         staffRole: payload.staffRole as StaffRole,
         mfaEnabled: Boolean(payload.mfaEnabled),
+        issuedAt: typeof payload.iat === 'number' ? payload.iat : 0,
       };
     }
     if (payload.mode === 'PORTAL') {
@@ -272,6 +311,7 @@ export class CryptoService {
         sub: String(payload.sub),
         email: String(payload.email),
         mfaEnabled: Boolean(payload.mfaEnabled),
+        issuedAt: typeof payload.iat === 'number' ? payload.iat : 0,
       };
     }
     throw new UnauthorizedException('Invalid session mode.');
@@ -329,7 +369,10 @@ export class CryptoService {
 
 @Injectable()
 export class RateLimiterService {
-  private readonly buckets = new Map<string, number[]>();
+  private readonly buckets = new Map<string, { hits: number[]; windowMs: number }>();
+  private lastSweep = Date.now();
+  private static readonly SWEEP_INTERVAL_MS = 60_000;
+  private static readonly MAX_KEYS = 100_000;
 
   assertWithinLimit(params: {
     key: string;
@@ -337,18 +380,41 @@ export class RateLimiterService {
     windowMs: number;
   }): void {
     const now = Date.now();
+    this.sweep(now);
     const cutoff = now - params.windowMs;
-    const recent = (this.buckets.get(params.key) ?? []).filter(
+    const recent = (this.buckets.get(params.key)?.hits ?? []).filter(
       (ts) => ts > cutoff,
     );
     if (recent.length >= params.maxRequests) {
+      this.buckets.set(params.key, { hits: recent, windowMs: params.windowMs });
       throw new HttpException(
         'RATE_LIMIT_EXCEEDED: Too many authentication or verification attempts. Please wait and try again.',
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
     recent.push(now);
-    this.buckets.set(params.key, recent);
+    this.buckets.delete(params.key); // re-insert so Map order tracks recency
+    this.buckets.set(params.key, { hits: recent, windowMs: params.windowMs });
+    while (this.buckets.size > RateLimiterService.MAX_KEYS) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+  }
+
+  /** Drops buckets whose newest hit has left its window, so memory stays bounded. */
+  private sweep(now: number): void {
+    if (now - this.lastSweep < RateLimiterService.SWEEP_INTERVAL_MS) return;
+    this.lastSweep = now;
+    for (const [key, bucket] of this.buckets) {
+      const newest = bucket.hits[bucket.hits.length - 1] ?? 0;
+      if (newest <= now - bucket.windowMs) this.buckets.delete(key);
+    }
+  }
+
+  /** Test/ops helper. */
+  get size(): number {
+    return this.buckets.size;
   }
 }
 
@@ -519,6 +585,21 @@ export class LegalOsAuthGuard implements CanActivate {
       claims = await this.crypto.verifyAccessJwt(token);
     } catch {
       throw new UnauthorizedException('Invalid or expired session token.');
+    }
+
+    // Access tokens minted before the user's last password change are dead.
+    const pwRes = await this.db.pool.query<{ changed_epoch: string | null }>(
+      'SELECT floor(extract(epoch FROM password_changed_at))::bigint AS changed_epoch FROM users WHERE id = $1',
+      [claims.sub],
+    );
+    if (!pwRes.rows[0]) {
+      throw new UnauthorizedException('Invalid or expired session token.');
+    }
+    const changedEpoch = pwRes.rows[0].changed_epoch;
+    if (changedEpoch !== null && (claims.issuedAt ?? 0) < Number(changedEpoch)) {
+      throw new UnauthorizedException(
+        'SESSION_SUPERSEDED: Password was changed. Please sign in again.',
+      );
     }
 
     const isPortalRoute = this.reflector.getAllAndOverride<boolean>(

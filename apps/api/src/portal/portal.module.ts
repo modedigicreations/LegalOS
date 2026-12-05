@@ -29,6 +29,7 @@ import {
   InfrastructureService,
   PortalOnly,
   type PortalClaims,
+  RateLimiterService,
 } from '../security/security.module.js';
 
 @Injectable()
@@ -38,6 +39,7 @@ export class PortalService {
     private readonly crypto: CryptoService,
     private readonly infra: InfrastructureService,
     private readonly audit: AuditLedgerService,
+    private readonly rateLimiter: RateLimiterService,
   ) {}
 
   async listAuthorizedMatters(portalUser: PortalClaims) {
@@ -108,9 +110,9 @@ export class PortalService {
           status: string;
           jurisdiction: string;
           currency: string;
-          description: string | null;
         }>(
-          `SELECT id, tenant_id, reference_code, title, module, status, jurisdiction, currency, description
+          // Internal matter description (strategy notes) never leaves the firm.
+          `SELECT id, tenant_id, reference_code, title, module, status, jurisdiction, currency
            FROM matters
            WHERE id = $1`,
           [matterId],
@@ -268,7 +270,15 @@ export class PortalService {
           canSubmitQuarantinedIntake: myPartiesRes.rows.some(
             (r) => r.can_submit_quarantined_intake,
           ),
-          matter,
+          matter: {
+            id: matter.id,
+            reference_code: matter.reference_code,
+            title: matter.title,
+            module: matter.module,
+            status: matter.status,
+            jurisdiction: matter.jurisdiction,
+            currency: matter.currency,
+          },
           propertyTransaction: propRes.rows[0] ?? null,
           dueDiligenceChecklist: ddRes.rows,
           milestones: milestonesRes.rows,
@@ -372,6 +382,11 @@ export class PortalService {
       throw new BadRequestException(parsed.error.flatten());
     }
     const input = parsed.data;
+    this.rateLimiter.assertWithinLimit({
+      key: `portal-intake:${portalUser.sub}`,
+      maxRequests: 20,
+      windowMs: 10 * 60_000,
+    });
     const bytes = Buffer.from(input.contentBase64, 'base64');
 
     try {

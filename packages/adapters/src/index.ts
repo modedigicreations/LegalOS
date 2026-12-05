@@ -2,6 +2,7 @@ import { chmod, mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   DocumentCategory,
+  ProposedContractKeyTerms,
   ReminderChannel,
 } from '@legalos/contracts';
 import { sha256Hex, verifySha256Integrity } from '@legalos/crypto';
@@ -297,8 +298,165 @@ export interface QuarantinedAiProposal {
   sourceCitations: Array<{ field: string; snippet: string }>;
 }
 
+const MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december',
+];
+const NUMBER_WORDS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, fourteen: 14, fifteen: 15, twenty: 20, thirty: 30, sixty: 60,
+  ninety: 90, eighteen: 18, twenty_four: 24, thirty_six: 36, forty_five: 45, hundred_twenty: 120,
+};
+
+function toNumber(word: string | undefined, digits: string | undefined): number | null {
+  if (digits && /^\d+$/.test(digits)) return Number(digits);
+  if (!word) return null;
+  if (/^\d+$/.test(word)) return Number(word);
+  const key = word.toLowerCase().replace(/[\s-]+/g, '_').replace(/_and_/g, '_');
+  return NUMBER_WORDS[key] ?? null;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** ISO, "1st January 2026", "January 1, 2026" or DD/MM/YYYY (Nigerian order). */
+export function parseLegalDate(raw: string): string | null {
+  const t = raw.trim();
+  let m = t.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = t.match(/^(\d{1,2})(?:st|nd|rd|th)?(?:\s+day\s+of)?\s+([A-Za-z]+),?\s+(\d{4})$/i);
+  if (m) {
+    const mi = MONTHS.indexOf(m[2]!.toLowerCase());
+    if (mi >= 0) return `${m[3]}-${pad2(mi + 1)}-${pad2(Number(m[1]))}`;
+  }
+  m = t.match(/^([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/);
+  if (m) {
+    const mi = MONTHS.indexOf(m[1]!.toLowerCase());
+    if (mi >= 0) return `${m[3]}-${pad2(mi + 1)}-${pad2(Number(m[2]))}`;
+  }
+  m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m && Number(m[2]) <= 12) return `${m[3]}-${pad2(Number(m[2]))}-${pad2(Number(m[1]))}`;
+  return null;
+}
+
+/** Adds months then subtracts a day: a 12-month term from 2026-01-01 ends 2026-12-31. */
+export function addTermToDate(isoDate: string, months: number): string {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  if (day > lastDay) {
+    d.setUTCDate(lastDay); // e.g. 31 Jan + 1 month ends on the last day of February
+  } else {
+    d.setUTCDate(day - 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+const DATE_TOKEN =
+  '(\\d{4}-\\d{2}-\\d{2}|\\d{1,2}(?:st|nd|rd|th)?(?:\\s+day\\s+of)?\\s+[A-Za-z]+,?\\s+\\d{4}|[A-Za-z]+\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{4}|\\d{1,2}\\/\\d{1,2}\\/\\d{4})';
+const NUM_TOKEN = '([A-Za-z]+(?:[\\s-][A-Za-z]+)?|\\d+)\\s*(?:\\((\\d+)\\))?';
+
+export function extractContractKeyTermsFromText(text: string): ProposedContractKeyTerms {
+  const corpus = text.replace(/\s+/g, ' ');
+  const citations: Array<{ field: string; excerpt: string }> = [];
+  const cite = (field: string, m: RegExpMatchArray | null) => {
+    if (m && m.index !== undefined) {
+      citations.push({ field, excerpt: corpus.slice(Math.max(0, m.index - 20), m.index + m[0].length + 20).trim() });
+    }
+  };
+
+  const effM = corpus.match(new RegExp(`(?:effective|commencement|start)\\s+date[^0-9A-Za-z]{0,10}(?:shall be|is|of|:)?\\s*(?:the\\s+)?${DATE_TOKEN}`, 'i'))
+    ?? corpus.match(new RegExp(`(?:commenc\\w*|effective)\\s+(?:on|from)\\s+(?:the\\s+)?${DATE_TOKEN}`, 'i'));
+  const effectiveDate = effM ? parseLegalDate(effM[1]!) : null;
+  if (effectiveDate) cite('effectiveDate', effM);
+
+  const expM = corpus.match(new RegExp(`(?:expir\\w*|terminat\\w*|end)\\s+(?:date\\s+)?(?:on|is|shall be|:)?\\s*(?:the\\s+)?${DATE_TOKEN}`, 'i'));
+  let expiryDate = expM ? parseLegalDate(expM[1]!) : null;
+  if (expiryDate) cite('expiryDate', expM);
+
+  const termM = corpus.match(new RegExp(`(?:term|period|duration)\\s+of\\s+${NUM_TOKEN}\\s*(year|month)s?`, 'i'));
+  let termMonths: number | null = null;
+  if (termM) {
+    const n = toNumber(termM[1], termM[2]);
+    if (n) {
+      termMonths = /year/i.test(termM[3]!) ? n * 12 : n;
+      cite('termMonths', termM);
+    }
+  }
+  if (!expiryDate && effectiveDate && termMonths) expiryDate = addTermToDate(effectiveDate, termMonths);
+
+  const autoM = corpus.match(/(automatically\s+(?:be\s+)?renew\w*|auto-?renew\w*|renew\w*\s+automatically|tacit(?:ly)?\s+renew\w*)/i);
+  const autoRenews = autoM ? true : null;
+  if (autoM) cite('autoRenews', autoM);
+
+  const renM = corpus.match(new RegExp(`renew\\w*\\s+(?:automatically\\s+)?for\\s+(?:a\\s+|an\\s+)?(?:further|successive|additional)?\\s*(?:periods?|terms?)?\\s*(?:of\\s+)?${NUM_TOKEN}\\s*(year|month)s?`, 'i'));
+  let renewalTermMonths: number | null = null;
+  if (renM) {
+    const n = toNumber(renM[1], renM[2]);
+    if (n) {
+      renewalTermMonths = /year/i.test(renM[3]!) ? n * 12 : n;
+      cite('renewalTermMonths', renM);
+    }
+  }
+
+  const noticeM = corpus.match(new RegExp(`${NUM_TOKEN}\\s*days'?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?notice`, 'i'))
+    ?? corpus.match(new RegExp(`notice\\s+(?:period\\s+)?of\\s+(?:not\\s+less\\s+than\\s+)?${NUM_TOKEN}\\s*days`, 'i'));
+  let noticePeriodDays: number | null = null;
+  if (noticeM) {
+    noticePeriodDays = toNumber(noticeM[1], noticeM[2]);
+    if (noticePeriodDays !== null) cite('noticePeriodDays', noticeM);
+  }
+
+  const lawM = corpus.match(/governed\s+by\s+(?:and\s+construed\s+in\s+accordance\s+with\s+)?the\s+laws?\s+of\s+(?:the\s+)?([A-Z][A-Za-z ]{2,60}?)(?=[.,;]|\s+and\s|$)/);
+  const governingLaw = lawM ? lawM[1]!.trim() : null;
+  if (lawM) cite('governingLaw', lawM);
+
+  let contractValueMinor: number | null = null;
+  let currency: string | null = null;
+  const valM = corpus.match(/(₦|NGN|N|US\$|USD|\$|£|GBP|€|EUR)\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2}))?/);
+  if (valM) {
+    const sym = valM[1]!;
+    currency = /₦|NGN|^N$/.test(sym) ? 'NGN' : /£|GBP/.test(sym) ? 'GBP' : /€|EUR/.test(sym) ? 'EUR' : 'USD';
+    contractValueMinor = Number(valM[2]!.replace(/,/g, '')) * 100 + Number(valM[3] ?? 0);
+    cite('contractValueMinor', valM);
+  }
+
+  const parties: string[] = [];
+  const betweenM = corpus.match(/\b[Bb](?:etween|ETWEEN)\s*:?\s*([A-Z][A-Za-z0-9&.,' -]{2,100}?)\s*(?:\([^)]*\)\s*)?,?\s+(?:and|AND)\s+([A-Z][A-Za-z0-9&.,' -]{2,100}?)\s*(?:\(|[.;]|$)/);
+  if (betweenM) {
+    for (const p of [betweenM[1], betweenM[2]]) {
+      const name = p!.replace(/[,\s]+$/, '').trim();
+      if (name && !parties.includes(name)) parties.push(name);
+    }
+    cite('parties', betweenM);
+  }
+
+  return {
+    parties,
+    effectiveDate,
+    expiryDate,
+    termMonths,
+    autoRenews,
+    renewalTermMonths,
+    noticePeriodDays,
+    governingLaw,
+    contractValueMinor,
+    currency,
+    citations,
+  };
+}
+
 export class DeterministicZeroRetentionAiAnalyzer {
   public readonly providerName = 'legalos-zero-retention-analyzer-v1';
+
+  /**
+   * Proposes key terms from contract text with deterministic pattern rules.
+   * Output is a proposal only; LegalOS stores it for human review.
+   */
+  extractContractKeyTerms(text: string): ProposedContractKeyTerms {
+    return extractContractKeyTermsFromText(text);
+  }
 
   analyzeDocument(params: {
     title: string;
@@ -433,38 +591,200 @@ export class DeterministicZeroRetentionAiAnalyzer {
 // 3. PLUGGABLE MULTI-CHANNEL NOTIFICATION DISPATCHER (EMAIL / SMS / WHATSAPP)
 // ============================================================================
 
+export interface OutboundNotification {
+  channel: ReminderChannel;
+  /** Email address for EMAIL; E.164 phone for SMS / WHATSAPP. */
+  to: string;
+  subject: string;
+  body: string;
+  /** Stable per message; providers that support it use it to drop duplicates. */
+  idempotencyKey: string;
+}
+
+export interface NotificationTransport {
+  readonly name: string;
+  send(message: OutboundNotification): Promise<{ providerMessageId: string }>;
+}
+
 export interface DispatchedReminderRecord {
   id: string;
   channel: ReminderChannel;
   recipient: string;
   subject: string;
+  body: string;
+  transport: string;
   dispatchedAtIso: string;
 }
 
-export class PluggableNotificationDispatcher {
-  private readonly outbox: DispatchedReminderRecord[] = [];
+/**
+ * Development / test transport: keeps messages in memory. `failNext(n)` makes
+ * the next n sends throw, to exercise retry handling.
+ */
+export class InMemoryNotificationTransport implements NotificationTransport {
+  readonly name = 'in-memory';
+  readonly sent: OutboundNotification[] = [];
+  private failures = 0;
 
-  async sendObligationReminder(params: {
-    channels: readonly ReminderChannel[];
-    recipient: string;
-    subject: string;
-  }): Promise<DispatchedReminderRecord[]> {
-    const sent: DispatchedReminderRecord[] = [];
-    for (const channel of params.channels) {
-      const record: DispatchedReminderRecord = {
-        id: `${channel.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        channel,
-        recipient: params.recipient,
-        subject: params.subject,
-        dispatchedAtIso: new Date().toISOString(),
-      };
-      this.outbox.push(record);
-      sent.push(record);
-    }
-    return sent;
+  failNext(count: number): void {
+    this.failures = count;
   }
 
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    if (this.failures > 0) {
+      this.failures -= 1;
+      throw new Error('SIMULATED_TRANSPORT_FAILURE');
+    }
+    this.sent.push(message);
+    return { providerMessageId: `mem-${this.sent.length}-${message.idempotencyKey.slice(0, 12)}` };
+  }
+}
+
+type FetchLike = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+
+/** Termii (Nigeria) for SMS and WhatsApp. https://developers.termii.com */
+export class TermiiNotificationTransport implements NotificationTransport {
+  readonly name: string;
+
+  constructor(
+    private readonly opts: {
+      apiKey: string;
+      senderId: string;
+      channel: 'generic' | 'dnd' | 'whatsapp';
+      baseUrl?: string;
+      fetchImpl?: FetchLike;
+    },
+  ) {
+    this.name = `termii-${opts.channel}`;
+  }
+
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    const fetchImpl = this.opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const res = await fetchImpl(`${this.opts.baseUrl ?? 'https://api.ng.termii.com'}/api/sms/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: this.opts.apiKey,
+        to: message.to.replace(/^\+/, ''),
+        from: this.opts.senderId,
+        sms: message.body.slice(0, 900),
+        type: 'plain',
+        channel: this.opts.channel,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      throw new Error(`TERMII_HTTP_${res.status}`);
+    }
+    const json = (await res.json()) as { message_id?: string; code?: string; message?: string };
+    if (!json.message_id) {
+      throw new Error(`TERMII_REJECTED: ${String(json.message ?? json.code ?? 'no message_id')}`);
+    }
+    return { providerMessageId: String(json.message_id) };
+  }
+}
+
+/**
+ * Posts each message as signed JSON to an HTTPS endpoint (e.g. your mail
+ * service or an automation hook). Header X-LegalOS-Signature is
+ * hex HMAC-SHA256 of the raw body using the shared secret.
+ */
+export class SignedWebhookNotificationTransport implements NotificationTransport {
+  readonly name = 'webhook';
+
+  constructor(
+    private readonly opts: { url: string; secret: string; fetchImpl?: FetchLike },
+  ) {
+    if (!/^https:\/\//.test(opts.url) && !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(opts.url)) {
+      throw new Error('Notification webhook URL must use HTTPS.');
+    }
+  }
+
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    const { createHmac } = await import('node:crypto');
+    const body = JSON.stringify(message);
+    const signature = createHmac('sha256', this.opts.secret).update(body).digest('hex');
+    const fetchImpl = this.opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const res = await fetchImpl(this.opts.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-LegalOS-Signature': signature,
+        'Idempotency-Key': message.idempotencyKey,
+      },
+      body,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`WEBHOOK_HTTP_${res.status}`);
+    return { providerMessageId: `webhook-${message.idempotencyKey}` };
+  }
+}
+
+/** Routes each message to the transport configured for its channel. */
+export class PluggableNotificationDispatcher {
+  private readonly log: DispatchedReminderRecord[] = [];
+  private readonly transports: Record<ReminderChannel, NotificationTransport>;
+
+  constructor(transports: Partial<Record<ReminderChannel, NotificationTransport>> = {}) {
+    const fallback = new InMemoryNotificationTransport();
+    this.transports = {
+      EMAIL: transports.EMAIL ?? fallback,
+      SMS: transports.SMS ?? fallback,
+      WHATSAPP: transports.WHATSAPP ?? fallback,
+    };
+  }
+
+  /** Builds transports from env: TERMII_API_KEY / TERMII_SENDER_ID, NOTIFY_EMAIL_WEBHOOK_URL / _SECRET. */
+  static fromEnv(env: Record<string, string | undefined>): PluggableNotificationDispatcher {
+    const t: Partial<Record<ReminderChannel, NotificationTransport>> = {};
+    if (env.TERMII_API_KEY && env.TERMII_SENDER_ID) {
+      const base = env.TERMII_BASE_URL;
+      t.SMS = new TermiiNotificationTransport({
+        apiKey: env.TERMII_API_KEY,
+        senderId: env.TERMII_SENDER_ID,
+        channel: 'dnd',
+        baseUrl: base,
+      });
+      t.WHATSAPP = new TermiiNotificationTransport({
+        apiKey: env.TERMII_API_KEY,
+        senderId: env.TERMII_WHATSAPP_SENDER_ID ?? env.TERMII_SENDER_ID,
+        channel: 'whatsapp',
+        baseUrl: base,
+      });
+    }
+    if (env.NOTIFY_EMAIL_WEBHOOK_URL && env.NOTIFY_EMAIL_WEBHOOK_SECRET) {
+      t.EMAIL = new SignedWebhookNotificationTransport({
+        url: env.NOTIFY_EMAIL_WEBHOOK_URL,
+        secret: env.NOTIFY_EMAIL_WEBHOOK_SECRET,
+      });
+    }
+    return new PluggableNotificationDispatcher(t);
+  }
+
+  transportFor(channel: ReminderChannel): NotificationTransport {
+    return this.transports[channel];
+  }
+
+  async dispatch(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    const transport = this.transports[message.channel];
+    const result = await transport.send(message);
+    this.log.push({
+      id: result.providerMessageId,
+      channel: message.channel,
+      recipient: message.to,
+      subject: message.subject,
+      body: message.body,
+      transport: transport.name,
+      dispatchedAtIso: new Date().toISOString(),
+    });
+    if (this.log.length > 1000) this.log.splice(0, this.log.length - 1000);
+    return result;
+  }
+
+  /** Recent dispatches from this process (diagnostics / tests). */
   getOutboxSnapshot(): readonly DispatchedReminderRecord[] {
-    return [...this.outbox];
+    return [...this.log];
   }
 }

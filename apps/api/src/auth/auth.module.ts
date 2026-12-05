@@ -6,6 +6,7 @@ import {
   ForbiddenException,
   Get,
   Injectable,
+  Ip,
   Module,
   Post,
   UnauthorizedException,
@@ -27,20 +28,32 @@ import {
   hashPassword,
   sha256Hex,
   verifyPassword,
-  verifyTotpCode,
   verifyTotpCodeWithStep,
 } from '@legalos/crypto';
 import { withBootstrapContext, withWorkspaceContext } from '@legalos/db';
 import {
   AuditLedgerService,
   CryptoService,
+  CurrentPortalUser,
   CurrentWorkspaceUser,
   DbService,
+  PortalOnly,
   Public,
   RateLimiterService,
   RequirePermissions,
+  type PortalClaims,
   type WorkspaceClaims,
 } from '../security/security.module.js';
+
+const ChangePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1).max(128),
+    newPassword: z.string().min(12).max(128),
+  })
+  .refine((v) => v.currentPassword !== v.newPassword, {
+    message: 'New password must differ from the current password.',
+    path: ['newPassword'],
+  });
 
 const InviteStaffSchema = z.object({
   email: z.string().email(),
@@ -118,19 +131,40 @@ export class AuthService {
         'MFA_TOTP_INVALID: Invalid 6-digit authenticator code.',
       );
     }
-    const prevStep =
-      params.lastLoginTotpStep !== null
-        ? Number(params.lastLoginTotpStep)
-        : null;
-    if (prevStep !== null && check.matchedStep <= prevStep) {
+    // Compare-and-set so two concurrent requests cannot both spend one code.
+    const consumed = await this.db.pool.query(
+      `UPDATE users SET last_login_totp_step = $1
+        WHERE id = $2 AND (last_login_totp_step IS NULL OR last_login_totp_step < $1)`,
+      [check.matchedStep, params.userId],
+    );
+    if (consumed.rowCount !== 1) {
       throw new UnauthorizedException(
         'MFA_TOTP_REPLAY_BLOCKED: Authenticator code was already used in this time window.',
       );
     }
-    await this.db.pool.query(
-      'UPDATE users SET last_login_totp_step = $1 WHERE id = $2',
-      [check.matchedStep, params.userId],
+  }
+
+  /** Verifies a step-up TOTP and burns its time step (separate counter from login). */
+  private async verifyAndConsumeStepUpTotp(
+    userId: string,
+    totpSecretEncrypted: string,
+    totpCode: string,
+  ): Promise<void> {
+    const secretBase32 = this.crypto.decryptUserTotpSecret(userId, totpSecretEncrypted);
+    const check = verifyTotpCodeWithStep(secretBase32, totpCode);
+    if (!check.valid || check.matchedStep === null) {
+      throw new UnauthorizedException('Invalid TOTP code for MFA step-up.');
+    }
+    const consumed = await this.db.pool.query(
+      `UPDATE users SET last_stepup_totp_step = $1
+        WHERE id = $2 AND (last_stepup_totp_step IS NULL OR last_stepup_totp_step < $1)`,
+      [check.matchedStep, userId],
     );
+    if (consumed.rowCount !== 1) {
+      throw new UnauthorizedException(
+        'MFA_TOTP_REPLAY_BLOCKED: Authenticator code was already used for step-up in this time window.',
+      );
+    }
   }
 
   async registerTenant(rawBody: unknown) {
@@ -270,7 +304,7 @@ export class AuthService {
     };
   }
 
-  async loginWorkspace(rawBody: unknown) {
+  async loginWorkspace(rawBody: unknown, clientIp?: string) {
     const parsed = LoginSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new BadRequestException(parsed.error.flatten());
@@ -283,6 +317,13 @@ export class AuthService {
       maxRequests: 12,
       windowMs: 60_000,
     });
+    if (clientIp) {
+      this.rateLimiter.assertWithinLimit({
+        key: `login-ip:${clientIp}`,
+        maxRequests: 60,
+        windowMs: 60_000,
+      });
+    }
 
     const userRes = await this.db.pool.query<{
       id: string;
@@ -367,7 +408,7 @@ export class AuthService {
     };
   }
 
-  async loginPortal(rawBody: unknown) {
+  async loginPortal(rawBody: unknown, clientIp?: string) {
     const parsed = LoginSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new BadRequestException(parsed.error.flatten());
@@ -380,6 +421,13 @@ export class AuthService {
       maxRequests: 12,
       windowMs: 60_000,
     });
+    if (clientIp) {
+      this.rateLimiter.assertWithinLimit({
+        key: `login-ip:${clientIp}`,
+        maxRequests: 60,
+        windowMs: 60_000,
+      });
+    }
 
     const userRes = await this.db.pool.query<{
       id: string;
@@ -597,13 +645,11 @@ export class AuthService {
       );
     }
 
-    const secretBase32 = this.crypto.decryptUserTotpSecret(
+    await this.verifyAndConsumeStepUpTotp(
       actor.sub,
       user.totp_secret_encrypted,
+      parsed.data.totpCode,
     );
-    if (!verifyTotpCode(secretBase32, parsed.data.totpCode)) {
-      throw new UnauthorizedException('Invalid TOTP code for MFA step-up.');
-    }
 
     const stepUpToken = await this.crypto.signStepUpToken({
       userId: actor.sub,
@@ -640,6 +686,11 @@ export class AuthService {
     if (!parsed.success) {
       throw new BadRequestException(parsed.error.flatten());
     }
+    this.rateLimiter.assertWithinLimit({
+      key: `mfa-enable:${actor.sub}`,
+      maxRequests: 10,
+      windowMs: 60_000,
+    });
     const userRes = await this.db.pool.query<{
       totp_secret_encrypted: string | null;
     }>('SELECT totp_secret_encrypted FROM users WHERE id = $1', [actor.sub]);
@@ -647,10 +698,7 @@ export class AuthService {
     if (!enc) {
       throw new BadRequestException('No TOTP secret provisioned.');
     }
-    const secret = this.crypto.decryptUserTotpSecret(actor.sub, enc);
-    if (!verifyTotpCode(secret, parsed.data.totpCode)) {
-      throw new UnauthorizedException('Invalid TOTP verification code.');
-    }
+    await this.verifyAndConsumeStepUpTotp(actor.sub, enc, parsed.data.totpCode);
     await this.db.pool.query(
       'UPDATE users SET totp_enabled = true WHERE id = $1',
       [actor.sub],
@@ -724,6 +772,74 @@ export class AuthService {
         };
       },
     );
+  }
+
+  /**
+   * Self-service password change for staff and portal users. Kills every
+   * refresh token and every access token issued before now.
+   */
+  async changePassword(
+    actor: WorkspaceClaims | PortalClaims,
+    rawBody: unknown,
+  ): Promise<{ changed: true; reauthenticate: true }> {
+    const parsed = ChangePasswordSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException(parsed.error.flatten());
+    }
+    this.rateLimiter.assertWithinLimit({
+      key: `password-change:${actor.sub}`,
+      maxRequests: 5,
+      windowMs: 15 * 60_000,
+    });
+    const userRes = await this.db.pool.query<{ password_hash: string }>(
+      'SELECT password_hash FROM users WHERE id = $1',
+      [actor.sub],
+    );
+    const current = userRes.rows[0];
+    const ok = await verifyPassword(
+      parsed.data.currentPassword,
+      current?.password_hash ?? DUMMY_PASSWORD_HASH,
+    );
+    if (!current || !ok) {
+      throw new UnauthorizedException('Current password is incorrect.');
+    }
+    const newHash = await hashPassword(parsed.data.newPassword);
+    const client = await this.db.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'UPDATE users SET password_hash = $1, password_changed_at = now() WHERE id = $2',
+        [newHash, actor.sub],
+      );
+      await client.query(
+        'UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL',
+        [actor.sub],
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+    if (actor.mode === 'WORKSPACE') {
+      await withWorkspaceContext(
+        this.db.pool,
+        { tenantId: actor.tenantId, userId: actor.sub },
+        async (c) => {
+          await this.audit.appendEvent(c, {
+            tenantId: actor.tenantId,
+            actorUserId: actor.sub,
+            actorMode: 'WORKSPACE',
+            action: 'PASSWORD_CHANGED',
+            entityType: 'user',
+            entityId: actor.sub,
+            payload: {},
+          });
+        },
+      );
+    }
+    return { changed: true, reauthenticate: true };
   }
 
   async getTenantOverview(actor: WorkspaceClaims) {
@@ -800,14 +916,31 @@ export class AuthController {
 
   @Public()
   @Post('login-workspace')
-  loginWorkspace(@Body() body: unknown) {
-    return this.auth.loginWorkspace(body);
+  loginWorkspace(@Body() body: unknown, @Ip() ip: string) {
+    return this.auth.loginWorkspace(body, ip);
   }
 
   @Public()
   @Post('login-portal')
-  loginPortal(@Body() body: unknown) {
-    return this.auth.loginPortal(body);
+  loginPortal(@Body() body: unknown, @Ip() ip: string) {
+    return this.auth.loginPortal(body, ip);
+  }
+
+  @Post('password/change')
+  changeWorkspacePassword(
+    @CurrentWorkspaceUser() user: WorkspaceClaims,
+    @Body() body: unknown,
+  ) {
+    return this.auth.changePassword(user, body);
+  }
+
+  @PortalOnly()
+  @Post('portal/password/change')
+  changePortalPassword(
+    @CurrentPortalUser() user: PortalClaims,
+    @Body() body: unknown,
+  ) {
+    return this.auth.changePassword(user, body);
   }
 
   @Public()

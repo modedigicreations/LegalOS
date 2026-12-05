@@ -4,6 +4,7 @@ import { AuthModule } from './auth/auth.module.js';
 import { ContractsModule } from './contracts/contracts.module.js';
 import { MattersModule } from './matters/matters.module.js';
 import { ObligationsModule } from './obligations/obligations.module.js';
+import { PlatformModule } from './platform/platform.module.js';
 import { PortalModule } from './portal/portal.module.js';
 import { Public, SecurityModule } from './security/security.module.js';
 
@@ -29,6 +30,7 @@ export class HealthController {
     ObligationsModule,
     ContractsModule,
     PortalModule,
+    PlatformModule,
   ],
   controllers: [HealthController],
 })

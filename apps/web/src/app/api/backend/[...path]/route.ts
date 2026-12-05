@@ -11,6 +11,8 @@ const SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/;
 const BLOCKED = new Set([
   'auth/login-workspace',
   'auth/login-portal',
+  'auth/login-platform',
+  'auth/switch-workspace',
   'auth/register-tenant',
   'auth/refresh',
   'auth/logout',

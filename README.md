@@ -24,6 +24,11 @@ npm run test
 # Run full adversarial PostgreSQL RLS, Ethical Wall, WORM & Audit Hash-Chain suite
 npm run test:security
 
+# Phone-width (390px) browser run of the whole product: firm, client portal,
+# workspace switching and platform admin (needs a build, PostgreSQL binaries
+# and a Chromium Playwright can launch)
+npm run build && npm run test:e2e
+
 # Start API & Web
 npm run dev:api
 npm run dev:web
@@ -34,7 +39,7 @@ npm run dev:web
 The browser only talks to the web app's own origin. The web app's server-side routes
 hold the session and forward API calls:
 
-- `/api/session/{login,register,refresh,logout}` — keep the refresh token in an
+- `/api/session/{login,register,refresh,logout,switch}` — keep the refresh token in an
   httpOnly, `SameSite=Strict` cookie (`__Host-` prefixed in production). The page only
   ever holds the 15-minute access token, in memory. Logout revokes the token family.
 - `/api/backend/*` — forwards to `/api/v1/*` with the bearer token and any
@@ -48,3 +53,53 @@ Settings:
 | `LEGALOS_API_URL` | web | `http://127.0.0.1:4200` | Where the web server reaches the API |
 | `LEGALOS_WEB_FORWARD_CLIENT_IP` | web | unset | `true` to pass the client IP on (only behind a proxy that sets `X-Forwarded-For`) |
 | `TRUST_PROXY` | api | unset | Express `trust proxy` value, e.g. `loopback`, so per-IP rate limits see real clients |
+
+Staff who belong to more than one workspace get a switcher in the top bar.
+`/api/session/switch` asks the API for a session in the chosen workspace
+(`POST /api/v1/auth/switch-workspace`, active membership in a non-suspended
+workspace only), swaps the cookie and revokes the old session.
+
+## Platform administration
+
+Platform administrators run the LegalOS service itself. They sign in at
+`/login?mode=platform` and get a separate kind of session (`PLATFORM`) that has
+no workspace: it cannot reach any matter, document or client route, and
+workspace sessions cannot reach `/api/v1/platform/*`. The admin can:
+
+- list workspaces with counts only (staff, matters, open deadlines, last
+  activity), never their contents;
+- suspend a workspace (reason + authenticator code): its staff are refused at
+  once, their sessions are revoked and the action is written to that
+  workspace's audit ledger; and reinstate it.
+
+Who is an admin is set by the API's environment:
+
+| Variable | Purpose |
+| --- | --- |
+| `SUPERADMIN_EMAIL` | Comma-separated admin emails. On start-up exactly these accounts are platform admins; anyone removed loses access immediately. Unset = leave admins as they are. |
+| `SUPERADMIN_INITIAL_PASSWORD` | 12+ characters. Used only to create a listed account that doesn't exist yet. That account must change it and set up an authenticator app before it can do anything. |
+| `SUPERADMIN_NAME` | Display name for a newly created admin (optional). |
+
+## Deploying (Railway)
+
+API service (`npm run build:packages && npm run build -w @legalos/api`,
+`npm run start -w @legalos/api`), with a Postgres service and a volume on the
+API mounted at `/data`:
+
+| Variable | Value |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `PORT` | `4200` |
+| `DATABASE_ADMIN_URL` | `${{Postgres.DATABASE_URL}}` (runs migrations, creates the `legalos_app` role) |
+| `LEGALOS_APP_DB_PASSWORD` | random, 16+ characters |
+| `DATABASE_URL` | `postgresql://legalos_app:${{LEGALOS_APP_DB_PASSWORD}}@${{Postgres.PGHOST}}:${{Postgres.PGPORT}}/${{Postgres.PGDATABASE}}` |
+| `JWT_ACCESS_SECRET`, `JWT_STEPUP_SECRET`, `AUDIT_HMAC_SECRET` | three different random values, 32+ characters |
+| `LEGALOS_MASTER_KEK_HEX` | 64 hex characters (`openssl rand -hex 32`). Losing it makes stored TOTP secrets and documents unreadable. |
+| `VAULT_LOCAL_ROOT` / `VAULT_INTAKE_QUARANTINE_ROOT` | `/data/worm-vault` / `/data/intake-quarantine` |
+| `CORS_ORIGINS` | the web app's public URL |
+| `TRUST_PROXY` | `uniquelocal` |
+| `SUPERADMIN_EMAIL`, `SUPERADMIN_INITIAL_PASSWORD` | see above |
+| `TERMII_*`, `NOTIFY_EMAIL_WEBHOOK_*` | optional; reminders are queued but not sent without them |
+
+Web service: `LEGALOS_API_URL=http://${{@legalos/api.RAILWAY_PRIVATE_DOMAIN}}:4200`
+and `LEGALOS_WEB_FORWARD_CLIENT_IP=true`.

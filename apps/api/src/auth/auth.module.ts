@@ -41,6 +41,7 @@ import {
   Public,
   RateLimiterService,
   RequirePermissions,
+  type PlatformClaims,
   type PortalClaims,
   type WorkspaceClaims,
 } from '../security/security.module.js';
@@ -86,7 +87,7 @@ export class AuthService {
   private async issueRefreshToken(params: {
     userId: string;
     tenantId: string | null;
-    sessionMode: 'WORKSPACE' | 'PORTAL';
+    sessionMode: 'WORKSPACE' | 'PORTAL' | 'PLATFORM';
     familyId?: string;
   }): Promise<string> {
     const raw = generateOpaqueToken(32);
@@ -145,7 +146,7 @@ export class AuthService {
   }
 
   /** Verifies a step-up TOTP and burns its time step (separate counter from login). */
-  private async verifyAndConsumeStepUpTotp(
+  async verifyAndConsumeStepUpTotp(
     userId: string,
     totpSecretEncrypted: string,
     totpCode: string,
@@ -359,13 +360,15 @@ export class AuthService {
       staff_role: WorkspaceClaims['staffRole'];
       tenant_name: string;
       tenant_type: string;
+      suspended: boolean;
     }>(
-      `SELECT tm.tenant_id, tm.staff_role, t.name AS tenant_name, t.tenant_type
+      `SELECT tm.tenant_id, tm.staff_role, t.name AS tenant_name, t.tenant_type,
+              t.suspended_at IS NOT NULL AS suspended
        FROM tenant_members tm
        JOIN tenants t ON t.id = tm.tenant_id
        WHERE tm.user_id = $1 AND tm.is_active = true
          AND ($2::uuid IS NULL OR tm.tenant_id = $2::uuid)
-       ORDER BY tm.created_at ASC`,
+       ORDER BY (t.suspended_at IS NOT NULL), tm.created_at ASC`,
       [user.id, input.tenantId ?? null],
     );
 
@@ -373,6 +376,11 @@ export class AuthService {
     if (!membership) {
       throw new ForbiddenException(
         'No active workspace membership found for this account.',
+      );
+    }
+    if (membership.suspended) {
+      throw new ForbiddenException(
+        'WORKSPACE_SUSPENDED: This workspace has been suspended. Contact LegalOS support.',
       );
     }
 
@@ -494,6 +502,159 @@ export class AuthService {
   }
 
   /**
+   * Platform administrator sign-in. Separate from workspace sign-in so a
+   * platform session never carries a tenant and can't reach matter data.
+   */
+  async loginPlatform(rawBody: unknown, clientIp?: string) {
+    const parsed = LoginSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException(parsed.error.flatten());
+    }
+    const input = parsed.data;
+    const normalizedEmail = input.email.toLowerCase().trim();
+    this.rateLimiter.assertWithinLimit({
+      key: `login-platform:${normalizedEmail}`,
+      maxRequests: 8,
+      windowMs: 60_000,
+    });
+    if (clientIp) {
+      this.rateLimiter.assertWithinLimit({
+        key: `login-ip:${clientIp}`,
+        maxRequests: 60,
+        windowMs: 60_000,
+      });
+    }
+    const userRes = await this.db.pool.query<{
+      id: string;
+      email: string;
+      full_name: string;
+      password_hash: string;
+      totp_secret_encrypted: string | null;
+      totp_enabled: boolean;
+      last_login_totp_step: string | null;
+      is_platform_admin: boolean;
+      must_change_password: boolean;
+    }>('SELECT * FROM users WHERE email = $1', [normalizedEmail]);
+    const user = userRes.rows[0];
+    const passwordValid = await verifyPassword(
+      input.password,
+      user?.password_hash ?? DUMMY_PASSWORD_HASH,
+    );
+    if (!user || !passwordValid || !user.is_platform_admin) {
+      throw new UnauthorizedException('Invalid credentials.');
+    }
+    if (user.totp_enabled && user.totp_secret_encrypted) {
+      await this.verifyAndConsumeLoginTotp({
+        userId: user.id,
+        totpSecretEncrypted: user.totp_secret_encrypted,
+        lastLoginTotpStep: user.last_login_totp_step,
+        totpCode: input.totpCode,
+      });
+    }
+    const accessToken = await this.crypto.signAccessJwt({
+      mode: 'PLATFORM',
+      sub: user.id,
+      email: user.email,
+      mfaEnabled: user.totp_enabled,
+    });
+    const refreshToken = await this.issueRefreshToken({
+      userId: user.id,
+      tenantId: null,
+      sessionMode: 'PLATFORM',
+    });
+    return {
+      mode: 'PLATFORM' as const,
+      user: { id: user.id, email: user.email, fullName: user.full_name },
+      mustChangePassword: user.must_change_password,
+      accessToken,
+      refreshToken,
+    };
+  }
+
+  /** Workspaces the signed-in staff member can switch to. */
+  async listMyWorkspaces(actor: WorkspaceClaims) {
+    const res = await this.db.pool.query<{
+      tenant_id: string;
+      name: string;
+      tenant_type: string;
+      staff_role: string;
+      suspended: boolean;
+    }>(
+      `SELECT tm.tenant_id, t.name, t.tenant_type, tm.staff_role, t.suspended_at IS NOT NULL AS suspended
+         FROM tenant_members tm JOIN tenants t ON t.id = tm.tenant_id
+        WHERE tm.user_id = $1 AND tm.is_active = true
+        ORDER BY t.name ASC`,
+      [actor.sub],
+    );
+    return {
+      currentTenantId: actor.tenantId,
+      workspaces: res.rows.map((r) => ({
+        id: r.tenant_id,
+        name: r.name,
+        tenantType: r.tenant_type,
+        staffRole: r.staff_role,
+        suspended: r.suspended,
+      })),
+    };
+  }
+
+  /**
+   * Moves a signed-in staff member to another workspace they belong to. They
+   * already proved who they are (password + TOTP), so no re-entry is needed;
+   * the caller revokes the old session's refresh token.
+   */
+  async switchWorkspace(actor: WorkspaceClaims, rawBody: unknown) {
+    const parsed = z.object({ tenantId: z.string().uuid() }).safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException(parsed.error.flatten());
+    }
+    const res = await this.db.pool.query<{
+      staff_role: WorkspaceClaims['staffRole'];
+      name: string;
+      tenant_type: string;
+      suspended: boolean;
+      email: string;
+      full_name: string;
+      totp_enabled: boolean;
+    }>(
+      `SELECT tm.staff_role, t.name, t.tenant_type, t.suspended_at IS NOT NULL AS suspended,
+              u.email, u.full_name, u.totp_enabled
+         FROM tenant_members tm
+         JOIN tenants t ON t.id = tm.tenant_id
+         JOIN users u ON u.id = tm.user_id
+        WHERE tm.user_id = $1 AND tm.tenant_id = $2 AND tm.is_active = true`,
+      [actor.sub, parsed.data.tenantId],
+    );
+    const m = res.rows[0];
+    if (!m) throw new ForbiddenException('You are not an active member of that workspace.');
+    if (m.suspended) {
+      throw new ForbiddenException(
+        'WORKSPACE_SUSPENDED: This workspace has been suspended. Contact LegalOS support.',
+      );
+    }
+    const accessToken = await this.crypto.signAccessJwt({
+      mode: 'WORKSPACE',
+      sub: actor.sub,
+      email: m.email,
+      tenantId: parsed.data.tenantId,
+      staffRole: m.staff_role,
+      mfaEnabled: m.totp_enabled,
+    });
+    const refreshToken = await this.issueRefreshToken({
+      userId: actor.sub,
+      tenantId: parsed.data.tenantId,
+      sessionMode: 'WORKSPACE',
+    });
+    return {
+      mode: 'WORKSPACE' as const,
+      user: { id: actor.sub, email: m.email, fullName: m.full_name, staffRole: m.staff_role },
+      tenant: { id: parsed.data.tenantId, name: m.name, tenantType: m.tenant_type },
+      accessToken,
+      refreshToken,
+    };
+  }
+
+  /**
    * Signs a session out: revokes the presented refresh token's whole family so
    * neither it nor any token rotated from it can mint access tokens again.
    * Unknown tokens are ignored so the call never reveals whether one existed.
@@ -529,7 +690,7 @@ export class AuthService {
         family_id: string;
         user_id: string;
         tenant_id: string | null;
-        session_mode: 'WORKSPACE' | 'PORTAL';
+        session_mode: 'WORKSPACE' | 'PORTAL' | 'PLATFORM';
         replaced_by_hash: string | null;
         revoked_at: Date | null;
         expires_at: Date;
@@ -610,10 +771,31 @@ export class AuthService {
         return { accessToken, refreshToken: newRaw };
       }
 
+      if (record.session_mode === 'PLATFORM') {
+        const adminRes = await client.query<{ is_platform_admin: boolean }>(
+          'SELECT is_platform_admin FROM users WHERE id = $1',
+          [record.user_id],
+        );
+        if (!adminRes.rows[0]?.is_platform_admin) {
+          await client.query('ROLLBACK');
+          throw new ForbiddenException('Platform access revoked.');
+        }
+        await client.query('COMMIT');
+        const accessToken = await this.crypto.signAccessJwt({
+          mode: 'PLATFORM',
+          sub: record.user_id,
+          email: user.email,
+          mfaEnabled: user.totp_enabled,
+        });
+        return { accessToken, refreshToken: newRaw };
+      }
+
       const memberRes = await client.query<{
         staff_role: WorkspaceClaims['staffRole'];
       }>(
-        'SELECT staff_role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
+        `SELECT tm.staff_role FROM tenant_members tm JOIN tenants t ON t.id = tm.tenant_id
+          WHERE tm.tenant_id = $1 AND tm.user_id = $2 AND tm.is_active = true
+            AND t.suspended_at IS NULL`,
         [record.tenant_id, record.user_id],
       );
       if (!memberRes.rows[0] || !record.tenant_id) {
@@ -798,7 +980,7 @@ export class AuthService {
    * refresh token and every access token issued before now.
    */
   async changePassword(
-    actor: WorkspaceClaims | PortalClaims,
+    actor: WorkspaceClaims | PortalClaims | PlatformClaims,
     rawBody: unknown,
   ): Promise<{ changed: true; reauthenticate: true }> {
     const parsed = ChangePasswordSchema.safeParse(rawBody);
@@ -827,7 +1009,7 @@ export class AuthService {
     try {
       await client.query('BEGIN');
       await client.query(
-        'UPDATE users SET password_hash = $1, password_changed_at = now() WHERE id = $2',
+        'UPDATE users SET password_hash = $1, password_changed_at = now(), must_change_password = false WHERE id = $2',
         [newHash, actor.sub],
       );
       await client.query(
@@ -937,6 +1119,22 @@ export class AuthController {
   @Post('login-workspace')
   loginWorkspace(@Body() body: unknown, @Ip() ip: string) {
     return this.auth.loginWorkspace(body, ip);
+  }
+
+  @Public()
+  @Post('login-platform')
+  loginPlatform(@Body() body: unknown, @Ip() ip: string) {
+    return this.auth.loginPlatform(body, ip);
+  }
+
+  @Get('workspaces')
+  myWorkspaces(@CurrentWorkspaceUser() user: WorkspaceClaims) {
+    return this.auth.listMyWorkspaces(user);
+  }
+
+  @Post('switch-workspace')
+  switchWorkspace(@CurrentWorkspaceUser() user: WorkspaceClaims, @Body() body: unknown) {
+    return this.auth.switchWorkspace(user, body);
   }
 
   @Public()

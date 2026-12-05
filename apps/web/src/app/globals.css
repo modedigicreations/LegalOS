@@ -141,6 +141,31 @@ a {
   min-block-size: 40px;
   padding-inline: 0.75rem;
 }
+.brand {
+  min-inline-size: 0;
+}
+.switcher {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  max-inline-size: 16rem;
+  margin-inline-start: auto;
+}
+.switcher select {
+  inline-size: 100%;
+  min-block-size: 40px;
+  background: var(--bg-navy-accent);
+  color: #fff;
+  border: 1px solid rgb(255 255 255 / 0.35);
+  border-radius: 8px;
+  padding-inline: 0.5rem;
+  font: inherit;
+  font-size: 0.875rem;
+}
+.switcher-error {
+  display: block;
+  font-size: 0.75rem;
+  color: #ffd6d6;
+}
 
 .navbar {
   background: var(--bg-navy-accent);
@@ -626,4 +651,33 @@ dialog.dialog::backdrop {
   .btn {
     transition: background-color 120ms ease;
   }
+}
+
+/* ---------- page-level confirmation (survives the form that raised it) ---------- */
+
+.flash {
+  position: fixed;
+  inset-inline: 0;
+  inset-block-end: 0;
+  z-index: 30;
+  pointer-events: none;
+  padding: 0 1rem max(1rem, env(safe-area-inset-bottom));
+}
+.flash-inner {
+  pointer-events: auto;
+  max-inline-size: 40rem;
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: var(--bg-navy);
+  color: #fff;
+  border-radius: var(--radius);
+  padding: 0.75rem 1rem;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.25);
+}
+.flash-inner span {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }

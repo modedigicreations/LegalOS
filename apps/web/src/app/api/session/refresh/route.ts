@@ -46,8 +46,9 @@ export async function POST(req: NextRequest) {
 
   const claims = decodeJwtPayload(data.accessToken) ?? {};
   const previous = readProfile(req);
-  const mode = claims.mode === 'PORTAL' ? 'PORTAL' : 'WORKSPACE';
+  const mode = claims.mode === 'PORTAL' ? 'PORTAL' : claims.mode === 'PLATFORM' ? 'PLATFORM' : 'WORKSPACE';
   const same = previous && previous.user.id === claims.sub && previous.mode === mode ? previous : null;
+  const sameTenant = same?.tenant && same.tenant.id === claims.tenantId ? same.tenant : undefined;
   const profile: SessionProfile = {
     mode,
     user: {
@@ -60,8 +61,8 @@ export async function POST(req: NextRequest) {
       mode === 'WORKSPACE'
         ? {
             id: String(claims.tenantId ?? ''),
-            name: same?.tenant?.name ?? 'Workspace',
-            tenantType: same?.tenant?.tenantType,
+            name: sameTenant?.name ?? 'Workspace',
+            tenantType: sameTenant?.tenantType,
           }
         : undefined,
     mfaEnabled: claims.mfaEnabled === true,

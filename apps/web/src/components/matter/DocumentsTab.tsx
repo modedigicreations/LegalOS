@@ -138,7 +138,7 @@ function AiReview({ matterId, ai, docTitle, reload }: { matterId: string; ai: Ro
   const proposed: Row[] = Array.isArray(ai.proposed_obligations) ? ai.proposed_obligations : [];
   const [keep, setKeep] = useState<boolean[]>(proposed.map(() => true));
   const [notes, setNotes] = useState('');
-  const action = useAction();
+  const action = useAction({ persist: true });
   const decide = (decision: 'VERIFIED' | 'REJECTED') =>
     action.run(async () => {
       const approvedObligations =

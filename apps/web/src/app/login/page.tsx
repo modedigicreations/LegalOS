@@ -3,14 +3,17 @@
 import Link from 'next/link';
 import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useSession, type SessionMode } from '@/lib/client/session';
+import { homeFor, useSession, type SessionMode } from '@/lib/client/session';
 import { Disclosure, Field, Loading, Notice, useAction } from '@/components/ui';
 
 function LoginForm() {
   const params = useSearchParams();
   const router = useRouter();
   const { login, status, profile } = useSession();
-  const [mode, setMode] = useState<SessionMode>(params.get('mode') === 'portal' ? 'PORTAL' : 'WORKSPACE');
+  const requested = params.get('mode');
+  const [mode, setMode] = useState<SessionMode>(
+    requested === 'portal' ? 'PORTAL' : requested === 'platform' ? 'PLATFORM' : 'WORKSPACE',
+  );
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
@@ -20,7 +23,7 @@ function LoginForm() {
 
   useEffect(() => {
     if (status === 'authenticated' && profile) {
-      router.replace(profile.mode === 'PORTAL' ? '/portal' : '/workspace');
+      router.replace(homeFor(profile.mode));
     }
   }, [status, profile, router]);
 
@@ -28,7 +31,11 @@ function LoginForm() {
 
   return (
     <>
-      <h1 id="main-heading">Sign in to LegalOS</h1>
+      <h1 id="main-heading">{mode === 'PLATFORM' ? 'Platform administrator sign-in' : 'Sign in to LegalOS'}</h1>
+      {mode === 'PLATFORM' ? (
+        <p className="hint">For LegalOS operators only. Firm staff and clients sign in on the main page.</p>
+      ) : (
+      <>
       <div className="segmented" role="group" aria-label="Account type">
         {(['WORKSPACE', 'PORTAL'] as const).map((m) => (
           <button
@@ -49,6 +56,8 @@ function LoginForm() {
           ? 'For partners, lawyers and staff of a firm or business.'
           : 'For clients and other parties a firm has invited to a matter.'}
       </p>
+      </>
+      )}
 
       <form
         className="card"
@@ -126,9 +135,38 @@ function LoginForm() {
         <p>
           New firm or business? <Link href="/register">Create a workspace</Link>
         </p>
-      ) : (
+      ) : mode === 'PORTAL' ? (
         <p className="hint">Portal accounts are created by the firm handling your matter.</p>
+      ) : (
+        <p>
+          <a
+            href="/login"
+            onClick={(e) => {
+              e.preventDefault();
+              setMode('WORKSPACE');
+              setError(null);
+              router.replace('/login');
+            }}
+          >
+            Back to firm and client sign-in
+          </a>
+        </p>
       )}
+      {mode !== 'PLATFORM' ? (
+        <p className="hint">
+          <a
+            href="/login?mode=platform"
+            onClick={(e) => {
+              e.preventDefault();
+              setMode('PLATFORM');
+              setError(null);
+              router.replace('/login?mode=platform');
+            }}
+          >
+            Platform administrator sign-in
+          </a>
+        </p>
+      ) : null}
     </>
   );
 }

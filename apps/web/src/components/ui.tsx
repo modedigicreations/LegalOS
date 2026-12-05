@@ -2,7 +2,9 @@
 
 import {
   cloneElement,
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useRef,
@@ -46,11 +48,45 @@ export function useApiQuery<T>(path: string | null, query?: ApiOptions['query'])
   return { data, error, loading, reload };
 }
 
+/* ---------------- page-level confirmations ---------------- */
+
+const FlashContext = createContext<((message: string) => void) | null>(null);
+
+/**
+ * Holds a confirmation above the page so it survives the form that produced
+ * it unmounting (e.g. a review panel that disappears once the item is
+ * verified). Cleared when `resetKey` changes, i.e. on navigation.
+ */
+export function FlashArea({ resetKey, children }: { resetKey: string; children: ReactNode }) {
+  const [message, setMessage] = useState<{ text: string; key: string } | null>(null);
+  const flash = useCallback((text: string) => setMessage({ text, key: resetKey }), [resetKey]);
+  const visible = message && message.key === resetKey ? message.text : null;
+  return (
+    <FlashContext.Provider value={flash}>
+      {children}
+      <div className="flash" role="status" aria-live="polite">
+        {visible ? (
+          <div className="flash-inner">
+            <span>{visible}</span>
+            <button type="button" className="btn btn-small btn-secondary" onClick={() => setMessage(null)}>
+              Dismiss
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </FlashContext.Provider>
+  );
+}
+
 /**
  * Wraps a submit handler with busy / error / success state. The handler's
- * return value (a string) becomes the success message.
+ * return value (a string) becomes the success message. With `persist`, the
+ * message goes to the page's FlashArea instead, for forms that unmount once
+ * they succeed.
  */
-export function useAction() {
+export function useAction(options: { persist?: boolean } = {}) {
+  const flash = useContext(FlashContext);
+  const toFlash = options.persist && flash ? flash : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -60,7 +96,10 @@ export function useAction() {
     setMessage(null);
     try {
       const msg = await fn();
-      if (msg) setMessage(msg);
+      if (msg) {
+        if (toFlash) toFlash(msg);
+        else setMessage(msg);
+      }
       return true;
     } catch (err) {
       setError(err instanceof ApiError || err instanceof Error ? err.message : String(err));
@@ -68,7 +107,7 @@ export function useAction() {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [toFlash]);
   return { busy, error, message, run, setError, setMessage };
 }
 

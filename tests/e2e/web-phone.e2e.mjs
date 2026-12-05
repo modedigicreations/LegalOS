@@ -1,0 +1,563 @@
+// End-to-end at phone width (390px): a throwaway Postgres cluster, the LegalOS
+// API in-process and `next start` for the web app, driven by Playwright.
+//
+//   npm run build && npm run test:e2e
+//
+// Needs PostgreSQL server binaries (initdb/pg_ctl) and a Chromium that
+// Playwright can launch. Screenshots go to $E2E_SHOTS (default: a temp dir).
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const OUT = process.env.E2E_SHOTS ?? mkdtempSync(path.join(os.tmpdir(), 'legalos-e2e-shots-'));
+mkdirSync(OUT, { recursive: true });
+const { startTestCluster } = await import(`${REPO}/tests/security/pg-harness.mjs`);
+const { generateTotpCode } = await import(`${REPO}/packages/crypto/dist/index.js`);
+const { createPgPool } = await import(`${REPO}/packages/db/dist/index.js`);
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
+}
+
+const PG_PORT = await freePort();
+const API_PORT = await freePort();
+const WEB_PORT = await freePort();
+const PLATFORM_EMAIL = 'ops@legalos.test';
+const PLATFORM_INITIAL = 'InitialPlatformPass!2026';
+const PLATFORM_PASSWORD = 'RotatedPlatformPass!2026';
+const WEB = `http://127.0.0.1:${WEB_PORT}`;
+
+const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'legalos-e2e-'));
+const pg = startTestCluster({ tmpRoot, port: PG_PORT });
+{
+  const boot = createPgPool(`postgresql://postgres@127.0.0.1:${PG_PORT}/postgres`);
+  await boot.query('CREATE DATABASE legalos');
+  await boot.end();
+}
+process.env.REMINDER_SWEEP_INTERVAL_MS = '0';
+process.env.CONTRACT_SWEEP_INTERVAL_MS = '0';
+process.env.DATABASE_ADMIN_URL = `postgresql://postgres@127.0.0.1:${PG_PORT}/legalos`;
+process.env.DATABASE_URL = `postgresql://legalos_app:legalos_dev_password@127.0.0.1:${PG_PORT}/legalos`;
+process.env.VAULT_LOCAL_ROOT = path.join(tmpRoot, 'worm-vault');
+process.env.VAULT_INTAKE_QUARANTINE_ROOT = path.join(tmpRoot, 'intake-quarantine');
+process.env.SUPERADMIN_EMAIL = PLATFORM_EMAIL;
+process.env.SUPERADMIN_INITIAL_PASSWORD = PLATFORM_INITIAL;
+const { createLegalOsApp } = await import(`${REPO}/apps/api/dist/main.js`);
+const api = await createLegalOsApp();
+await api.listen(API_PORT, '127.0.0.1');
+
+const web = spawn('npx', ['next', 'start', '-p', String(WEB_PORT), '-H', '127.0.0.1'], {
+  cwd: `${REPO}/apps/web`,
+  env: { ...process.env, LEGALOS_API_URL: `http://127.0.0.1:${API_PORT}`, NODE_ENV: 'production' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+  detached: true,
+});
+let webLog = '';
+web.stdout.on('data', (d) => (webLog += d));
+web.stderr.on('data', (d) => (webLog += d));
+for (let i = 0; i < 60; i++) {
+  try {
+    if ((await fetch(`${WEB}/login`)).ok) break;
+  } catch {}
+  await new Promise((r) => setTimeout(r, 500));
+}
+
+const results = [];
+const check = (name, ok, detail = '') => {
+  results.push({ name, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
+};
+
+// A TOTP code from a step not used yet for this purpose (login and step-up are tracked separately).
+const usedSteps = { login: -1, stepup: -1 };
+async function freshCode(secret, purpose) {
+  for (;;) {
+    const step = Math.floor(Date.now() / 30000);
+    if (step > usedSteps[purpose]) {
+      usedSteps[purpose] = step;
+      return generateTotpCode(secret);
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+const browser = await chromium.launch();
+const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+const page = await ctx.newPage();
+const consoleErrors = [];
+page.on('console', (m) => {
+  // 4xx answers the test provokes on purpose show up as resource errors.
+  if (m.type() === 'error') consoleErrors.push(m.text());
+});
+page.on('pageerror', (e) => consoleErrors.push(String(e)));
+
+async function shot(name) {
+  await page.screenshot({ path: path.join(OUT, `${name}.png`), fullPage: true });
+}
+async function noOverflow(label) {
+  const w = await page.evaluate(() => document.documentElement.scrollWidth);
+  check(`no horizontal scroll: ${label}`, w <= 390, `scrollWidth=${w}`);
+}
+async function stepUpIfAsked(secret) {
+  const dialog = page.locator('dialog.dialog');
+  try {
+    await dialog.waitFor({ state: 'visible', timeout: 4000 });
+  } catch {
+    return false;
+  }
+  await shot('step-up-dialog');
+  await dialog.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(secret, 'stepup'));
+  await dialog.getByRole('button', { name: 'Verify' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  return true;
+}
+const openDetails = (summary) => page.locator('summary', { hasText: summary }).first().click();
+
+try {
+  // ---------- register ----------
+  await page.goto(`${WEB}/`);
+  await page.waitForURL(/\/login/);
+  await shot('01-login');
+  await noOverflow('login');
+  await page.getByRole('link', { name: 'Create a workspace' }).click();
+  await page.getByLabel('Firm or business name', { exact: true }).fill('Okafor & Bello LP');
+  await page.getByLabel('Contracts', { exact: true }).check();
+  await page.getByLabel('Your full name', { exact: true }).fill('Ngozi Okafor');
+  await page.getByLabel('Your email', { exact: true }).fill('ngozi@okaforbello.ng');
+  await page.getByLabel(/^Password/).fill('ManagingPartner!2026');
+  await shot('02-register');
+  await noOverflow('register');
+  await page.getByRole('button', { name: 'Create workspace' }).click();
+  const keyEl = page.getByLabel('Authenticator setup key');
+  await keyEl.waitFor();
+  const secret = (await keyEl.innerText()).replace(/\s+/g, '');
+  check('registration shows TOTP setup key', /^[A-Z2-7]{16,}$/.test(secret));
+  await shot('03-mfa-setup');
+  await noOverflow('mfa setup');
+  await page.getByRole('button', { name: /saved it/ }).click();
+  await page.waitForURL('**/workspace');
+  await page.getByRole('heading', { name: /Good day, Ngozi/ }).waitFor();
+  await shot('04-dashboard-empty');
+
+  // cookie flags
+  const cookies = await ctx.cookies();
+  const rt = cookies.find((c) => c.name.includes('legalos_rt'));
+  check('refresh cookie is httpOnly + SameSite=Strict', Boolean(rt?.httpOnly && rt.sameSite === 'Strict'), `${rt?.name} secure=${rt?.secure}`);
+  const tokenInStorage = await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }));
+  check('no tokens in web storage', !/eyJ|refresh/i.test(tokenInStorage));
+
+  // session survives reload (refresh cookie -> new access token)
+  await page.reload();
+  await page.getByRole('heading', { name: /Good day/ }).waitFor();
+  check('session survives a page reload', true);
+
+  // ---------- create matter ----------
+  await page.getByRole('link', { name: 'New matter' }).click();
+  await page.getByLabel('Title', { exact: true }).fill('Purchase of 14 Bourdillon Road, Ikoyi');
+  await page.getByLabel('Reference', { exact: true }).fill('PROP-2026-014');
+  await page.getByLabel('Practice area', { exact: true }).selectOption('PROPERTY');
+  await page.getByLabel('Property address', { exact: true }).fill('14 Bourdillon Road, Ikoyi, Lagos');
+  await page.getByLabel('Agreed price', { exact: true }).fill('450,000,000');
+  await shot('05-new-matter');
+  await noOverflow('new matter form');
+  await page.getByRole('button', { name: 'Create matter' }).click();
+  await page.waitForURL(/\/workspace\/matters\/[0-9a-f-]{36}$/);
+  const matterUrl = page.url();
+  const matterId = matterUrl.split('/').pop();
+  await page.getByRole('heading', { name: /Bourdillon/ }).waitFor();
+  await shot('06-matter-overview');
+  await noOverflow('matter overview');
+  check('matter created with seeded checklist', (await page.locator('.stat .label', { hasText: 'Checks done' }).count()) === 1);
+
+  // ---------- upload document (AI summary) ----------
+  await page.goto(`${matterUrl}?tab=documents`);
+  await openDetails('Upload a document');
+  const deedText = `DEED OF ASSIGNMENT between Chief Adewale Bello and Ngozi Okafor.
+Certificate of Occupancy No. LA/2019/4471. Governor's consent application must be filed by 15 March 2027.`;
+  await page.getByLabel('File', { exact: false }).first().setInputFiles({
+    name: 'deed-of-assignment.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from(deedText),
+  });
+  await page.getByLabel('Title', { exact: true }).fill('Deed of Assignment (draft)');
+  await page.getByLabel('Category', { exact: true }).selectOption('DEED_OF_ASSIGNMENT');
+  await page.getByLabel('Text for the AI summary', { exact: false }).fill(deedText);
+  await page.getByRole('button', { name: 'Upload to vault' }).click();
+  await page.locator('.notice-ok', { hasText: 'Stored as version 1' }).waitFor();
+  check('document uploaded through the proxy', true);
+  await shot('07-documents');
+  await noOverflow('documents');
+
+  // AI review requires MFA step-up (tenant requires it)
+  const aiCard = page.locator('#ai-queue').locator('..');
+  if (await page.locator('#ai-queue').count()) {
+    await aiCard.getByRole('button', { name: 'Verify' }).first().click();
+    const asked = await stepUpIfAsked(secret);
+    check('AI verify asks for an authenticator code (step-up)', asked);
+    const flashed = await page.locator('.flash', { hasText: 'Verified.' }).waitFor({ timeout: 10000 }).then(() => true, () => false);
+    check('AI review verified after step-up', (await page.locator('#ai-queue').count()) === 0);
+    check('AI review confirmation stays visible after its panel closes', flashed);
+  } else {
+    check('AI summary queued for review', false, 'no AI queue shown');
+  }
+
+  // download
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Download' }).first().click(),
+  ]);
+  check('document download', download.suggestedFilename() === 'deed-of-assignment.txt', download.suggestedFilename());
+
+  // ---------- milestones: verify first milestone (step-up) ----------
+  await page.goto(`${matterUrl}?tab=milestones`);
+  await page.getByRole('heading', { name: 'Milestones' }).waitFor();
+  const msCount = await page.locator('summary', { hasText: 'Verify with evidence' }).count();
+  if (msCount) {
+    await openDetails('Verify with evidence');
+    await page.getByLabel('Evidence', { exact: true }).first().selectOption({ index: 1 });
+    await page.getByLabel('Notes', { exact: true }).first().fill('Searched at Lands Registry; title clean.');
+    await page.getByRole('button', { name: 'Verify milestone' }).first().click();
+    await stepUpIfAsked(secret);
+    const flashed = await page.locator('.flash', { hasText: 'Milestone verified.' }).waitFor({ timeout: 10000 }).then(() => true, () => false);
+    check('milestone verified with evidence', (await page.locator('.badge-ok', { hasText: 'Verified' }).count()) >= 1);
+    check('milestone confirmation stays visible', flashed);
+    await shot('08b-flash-confirmation');
+  }
+  await shot('08-milestones');
+  await noOverflow('milestones');
+
+  // ---------- deadline ----------
+  await page.goto(`${matterUrl}?tab=deadlines`);
+  await openDetails('Add a deadline');
+  await page.getByLabel('What is due', { exact: true }).fill('Pay Lagos land use charge');
+  await page.getByLabel('Type', { exact: true }).selectOption('PAYMENT_TERM');
+  const due = new Date(Date.now() + 20 * 86400000).toISOString().slice(0, 10);
+  await page.getByLabel('Due date', { exact: true }).fill(due);
+  await page.getByRole('button', { name: 'Add deadline' }).click();
+  await page.locator('.notice-ok', { hasText: 'Deadline added' }).waitFor();
+  check('deadline added with reminders', true, await page.locator('.notice-ok').first().innerText());
+  await shot('09-deadlines');
+  await noOverflow('deadlines');
+
+  // ---------- fees ----------
+  await page.goto(`${matterUrl}?tab=fees`);
+  await openDetails('Record time or a fee');
+  await page.getByLabel('Description', { exact: true }).fill('Review of title documents');
+  await page.getByLabel('Hours', { exact: true }).fill('2.5');
+  await page.getByLabel(/Hourly rate/).fill('75,000');
+  await page.getByRole('button', { name: 'Record' }).click();
+  await page.locator('.title', { hasText: 'Review of title documents' }).waitFor();
+  const unbilled = await page.locator('.stat', { hasText: 'Unbilled' }).locator('.value').innerText();
+  check('time entry recorded and totalled', /187,500/.test(unbilled), unbilled);
+  await shot('10-fees');
+  await noOverflow('fees');
+
+  // ---------- contract on the matter ----------
+  await page.goto(`${matterUrl}?tab=activity`);
+  await openDetails('Hand off to another practice area');
+  await page.getByLabel('New matter title', { exact: true }).fill('Ikoyi facility management');
+  await page.getByLabel('New reference', { exact: true }).fill('CON-2026-031');
+  await page.getByLabel('Deed of Assignment (draft)').check();
+  await page.getByRole('button', { name: 'Open linked matter' }).click();
+  await page.waitForURL((u) => /\/workspace\/matters\/[0-9a-f-]{36}$/.test(u.pathname) && !u.href.startsWith(matterUrl));
+  await page.getByRole('heading', { name: 'Ikoyi facility management' }).waitFor();
+  check('property -> contracts hand-off opens linked matter', true);
+  const contractsMatterUrl = page.url();
+  await page.goto(`${contractsMatterUrl}?tab=contracts`);
+  await openDetails('Add a contract');
+  await page.getByLabel('Title', { exact: true }).fill('Facility management agreement');
+  await page.getByLabel('Counterparty', { exact: true }).fill('Ikoyi Estates FM Ltd');
+  await page.getByLabel('Type', { exact: true }).selectOption('FACILITY_MANAGEMENT');
+  await page.getByLabel('Starts', { exact: true }).fill(new Date().toISOString().slice(0, 10));
+  await page.getByLabel('Ends', { exact: true }).fill(new Date(Date.now() + 60 * 86400000).toISOString().slice(0, 10));
+  await page.getByLabel('Notice period (days)', { exact: true }).fill('30');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await page.locator('.list .title', { hasText: 'Facility management agreement' }).waitFor();
+  await page.locator('summary', { hasText: 'Actions' }).first().click();
+  await page.getByRole('button', { name: 'Approve and activate' }).click();
+  await page.locator('.flash', { hasText: 'Contract is active' }).waitFor();
+  check('contract created and activated', true);
+  await shot('11-contracts');
+  await noOverflow('matter contracts');
+
+  // ---------- add a client party with portal access ----------
+  await page.goto(`${matterUrl}?tab=people`);
+  await openDetails('Add a party');
+  await page.getByLabel('Full name', { exact: true }).fill('Chinedu Eze');
+  await page.getByLabel('Email', { exact: true }).fill('chinedu.eze@example.com');
+  await page.getByLabel('Role', { exact: true }).selectOption('BUYER');
+  await page.getByLabel('Temporary portal password', { exact: false }).fill('ClientPortalPass!2026');
+  await page.getByRole('button', { name: 'Add party' }).click();
+  await page.locator('.notice-ok', { hasText: 'Party added' }).waitFor({ timeout: 10000 }).catch(() => {});
+  await stepUpIfAsked(secret);
+  const partyOk = await page.locator('.title', { hasText: 'Chinedu Eze' }).count();
+  check('portal party added', partyOk === 1, partyOk ? '' : await page.locator('.notice-error').first().innerText().catch(() => ''));
+  await shot('12-people');
+  await noOverflow('people');
+
+  // share the deed with portal parties (party_visibility:grant -> step-up)
+  await page.goto(`${matterUrl}?tab=documents`);
+  await openDetails('Sharing');
+  await page.getByLabel('Who can see it', { exact: true }).last().selectOption('ALL_PORTAL_PARTIES');
+  await page.getByRole('button', { name: 'Save sharing' }).click();
+  await stepUpIfAsked(secret);
+  await page.locator('.notice-ok', { hasText: 'Sharing updated' }).waitFor({ timeout: 10000 }).catch(() => {});
+  check('document shared to portal', (await page.locator('.notice-ok', { hasText: 'Sharing updated' }).count()) === 1);
+
+  // ---------- registers ----------
+  for (const [p, name] of [
+    ['/workspace', '13-dashboard'],
+    ['/workspace/matters', '14-matters'],
+    ['/workspace/deadlines', '15-deadlines-register'],
+    ['/workspace/contracts', '16-contracts-register'],
+    ['/workspace/team', '17-team'],
+    ['/workspace/account', '18-security'],
+  ]) {
+    await page.goto(`${WEB}${p}`);
+    await page.locator('h1').waitFor();
+    await page.waitForLoadState('networkidle');
+    await shot(name);
+    await noOverflow(p);
+  }
+  await page.goto(`${WEB}/workspace`);
+  check('dashboard lists the deadline', await page.getByText('Pay Lagos land use charge').first().waitFor({ timeout: 10000 }).then(() => true, () => false));
+
+  await page.goto(`${WEB}/workspace/account`);
+  await page.getByRole('button', { name: 'Check audit ledger' }).click();
+  await page.locator('.notice', { hasText: /Ledger/ }).waitFor();
+  check('audit ledger verifies', (await page.locator('.notice-ok', { hasText: 'Ledger intact' }).count()) === 1);
+
+  // ---------- proxy hardening ----------
+  const blocked = await page.evaluate(async () => (await fetch('/api/backend/auth/refresh', { method: 'POST', body: '{}' })).status);
+  check('proxy refuses session endpoints', blocked === 404, String(blocked));
+  const traversal = await page.evaluate(async () => (await fetch('/api/backend/..%2F..%2Fetc/passwd')).status);
+  check('proxy refuses path traversal', traversal === 404, String(traversal));
+  const crossSite = await fetch(`${WEB}/api/session/refresh`, {
+    method: 'POST',
+    headers: { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', cookie: `${rt.name}=${rt.value}` },
+  });
+  check('refresh refuses cross-site requests', crossSite.status === 403, String(crossSite.status));
+
+  // ---------- sign out revokes the refresh token ----------
+  const before = (await ctx.cookies()).find((c) => c.name.includes('legalos_rt'));
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForURL(/\/login/);
+  const replay = await fetch(`http://127.0.0.1:${API_PORT}/api/v1/auth/refresh`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ refreshToken: before.value }),
+  });
+  check('sign-out revokes the refresh token server-side', replay.status === 401, String(replay.status));
+
+  // ---------- client portal ----------
+  await page.getByRole('button', { name: 'Client portal' }).click();
+  await page.getByLabel('Email', { exact: true }).fill('chinedu.eze@example.com');
+  await page.getByLabel('Password', { exact: true }).fill('ClientPortalPass!2026');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.waitForURL('**/portal');
+  await page.getByText('Purchase of 14 Bourdillon Road').waitFor();
+  await shot('19-portal-home');
+  await noOverflow('portal home');
+  await page.getByText('Purchase of 14 Bourdillon Road').click();
+  await page.getByRole('heading', { name: 'Documents shared with you' }).waitFor();
+  check('portal sees shared document', (await page.locator('.title', { hasText: 'Deed of Assignment (draft)' }).count()) === 1);
+  check('portal does not see internal fees', (await page.locator('text=Review of title documents').count()) === 0);
+  await openDetails('Send a document to your lawyer');
+  await page.getByLabel('What is it', { exact: true }).selectOption('PAYMENT_RECEIPT');
+  await page.getByLabel('File', { exact: false }).first().setInputFiles({
+    name: 'transfer-receipt.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('GTBank transfer receipt: NGN 45,000,000 deposit. Ref GTB-883201.'),
+  });
+  await page.getByLabel('Title', { exact: true }).fill('Deposit transfer receipt');
+  await page.getByRole('button', { name: 'Send securely' }).click();
+  await page.locator('.notice-ok', { hasText: 'Sent' }).waitFor();
+  check('portal intake upload quarantined', (await page.locator('.badge', { hasText: 'Quarantined pending review' }).count()) === 1);
+  await shot('20-portal-matter');
+  await noOverflow('portal matter');
+  await page.getByRole('link', { name: 'Account' }).click();
+  await page.getByRole('heading', { name: 'Change password' }).waitFor();
+  await shot('21-portal-account');
+  // portal user cannot reach workspace screens
+  await page.goto(`${WEB}/workspace/matters`);
+  await page.waitForURL('**/portal');
+  check('portal user is kept out of workspace screens', true);
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForURL(/\/login/);
+
+  // ---------- back to the firm: MFA login + intake review ----------
+  await page.getByRole('button', { name: 'Firm workspace' }).click();
+  await page.getByLabel('Email', { exact: true }).fill('ngozi@okaforbello.ng');
+  await page.getByLabel('Password', { exact: true }).fill('ManagingPartner!2026');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByLabel('Authenticator code', { exact: true }).waitFor();
+  await shot('22-login-mfa');
+  check('workspace sign-in asks for TOTP', true);
+  await page.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(secret, 'login'));
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.waitForURL('**/workspace');
+  await page.goto(`${matterUrl}?tab=intake`);
+  await openDetails('Review');
+  await page.getByRole('button', { name: 'Accept into vault' }).click();
+  await page.locator('.badge', { hasText: 'Promoted to vault' }).waitFor();
+  check('firm accepts client upload into the vault', true);
+  check(
+    'intake confirmation stays visible after the review panel closes',
+    (await page.locator('.flash', { hasText: 'Moved into the vault' }).count()) === 1,
+  );
+  await shot('23-intake-reviewed');
+
+  // ---------- workspace switcher ----------
+  // A second firm adds Ngozi as a lawyer (existing account, so no new password).
+  const other = await fetch(`http://127.0.0.1:${API_PORT}/api/v1/auth/register-tenant`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      tenantName: 'Victoria Island Chambers',
+      enabledModules: ['PROPERTY'],
+      requireMfaStepUp: false,
+      adminFullName: 'Kemi Adebayo',
+      adminEmail: 'kemi@vichambers.ng',
+      adminPassword: 'SecondFirmPartner!2026',
+    }),
+  }).then((r) => r.json());
+  const invited = await fetch(`http://127.0.0.1:${API_PORT}/api/v1/auth/staff/invite`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${other.accessToken}` },
+    body: JSON.stringify({ email: 'ngozi@okaforbello.ng', fullName: 'Ngozi Okafor', password: 'NotUsedExisting!2026', staffRole: 'LAWYER' }),
+  });
+  check('second firm adds an existing user', invited.ok, String(invited.status));
+  await page.goto(`${WEB}/workspace`);
+  const switcher = page.getByLabel('Switch workspace', { exact: true });
+  await switcher.waitFor();
+  await shot('24-switcher');
+  await noOverflow('workspace switcher');
+  await switcher.selectOption({ label: 'Victoria Island Chambers' });
+  await page.locator('.brand small', { hasText: 'Victoria Island Chambers' }).waitFor();
+  await page.getByRole('heading', { name: /Good day, Ngozi/ }).waitFor();
+  check(
+    'switching workspace shows only that workspace',
+    (await page.getByText('Purchase of 14 Bourdillon Road').count()) === 0,
+  );
+  await page.reload();
+  await page.locator('.brand small', { hasText: 'Victoria Island Chambers' }).waitFor({ timeout: 10000 }).catch(() => {});
+  check('switched workspace survives a reload', (await page.locator('.brand small').innerText()) === 'Victoria Island Chambers');
+  await page.getByLabel('Switch workspace', { exact: true }).selectOption({ label: 'Okafor & Bello LP' });
+  await page.locator('.brand small', { hasText: 'Okafor & Bello LP' }).waitFor();
+  check('switch back to the first workspace', true);
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForURL(/\/login/);
+
+  // A live firm session (e.g. Ngozi's phone) that suspension must end.
+  const liveFirm = await fetch(`http://127.0.0.1:${API_PORT}/api/v1/auth/login-workspace`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      email: 'ngozi@okaforbello.ng',
+      password: 'ManagingPartner!2026',
+      totpCode: await freshCode(secret, 'login'),
+    }),
+  }).then((r) => r.json());
+
+  // ---------- platform administrator ----------
+  await page.getByRole('link', { name: 'Platform administrator sign-in' }).click();
+  await page.getByRole('heading', { name: 'Platform administrator sign-in' }).waitFor();
+  await shot('25-platform-login');
+  await noOverflow('platform login');
+  await page.getByLabel('Email', { exact: true }).fill(PLATFORM_EMAIL);
+  await page.getByLabel('Password', { exact: true }).fill(PLATFORM_INITIAL);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.waitForURL('**/platform');
+  await page.getByRole('heading', { name: 'Change your initial password' }).waitFor();
+  check('platform admin must change the initial password first', true);
+  await shot('26-platform-forced-password');
+  await noOverflow('platform forced password');
+  await page.getByLabel('Current password', { exact: true }).fill(PLATFORM_INITIAL);
+  await page.getByLabel('New password', { exact: true }).fill(PLATFORM_PASSWORD);
+  await page.getByLabel('Repeat new password', { exact: true }).fill(PLATFORM_PASSWORD);
+  await page.getByRole('button', { name: 'Change password' }).click();
+  await page.waitForURL(/\/login/);
+  await page.getByRole('heading', { name: 'Platform administrator sign-in' }).waitFor();
+  check('after the password change it returns to platform sign-in', true);
+  await page.getByLabel('Email', { exact: true }).fill(PLATFORM_EMAIL);
+  await page.getByLabel('Password', { exact: true }).fill(PLATFORM_PASSWORD);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('heading', { name: 'Set up two-step sign-in' }).waitFor();
+  await page.getByRole('button', { name: 'Show setup key' }).click();
+  const platformKey = page.getByLabel('Authenticator setup key');
+  await platformKey.waitFor();
+  const platformSecret = (await platformKey.innerText()).replace(/\s+/g, '');
+  await shot('27-platform-mfa');
+  await noOverflow('platform mfa');
+  await page.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(platformSecret, 'stepup'));
+  await page.getByRole('button', { name: 'Turn on' }).click();
+  const okafor = page.getByRole('region', { name: 'Okafor & Bello LP' });
+  await okafor.waitFor();
+  check('platform lists workspaces once MFA is on', (await page.getByRole('region', { name: 'Victoria Island Chambers' }).count()) === 1);
+  check('platform view shows no matter contents', (await page.getByText('Bourdillon').count()) === 0);
+  await shot('28-platform-workspaces');
+  await noOverflow('platform workspaces');
+
+  await okafor.getByRole('button', { name: 'Suspend Okafor & Bello LP' }).click();
+  await okafor.getByLabel('Reason', { exact: true }).fill('Subscription unpaid for 60 days');
+  await okafor.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(platformSecret, 'stepup'));
+  await okafor.getByRole('button', { name: 'Suspend workspace' }).click();
+  await page.locator('.notice-ok', { hasText: 'is suspended' }).waitFor();
+  await okafor.locator('.badge-danger', { hasText: 'Suspended' }).waitFor();
+  check('platform suspends a workspace', true);
+  await shot('29-platform-suspended');
+  const suspendedRefresh = await fetch(`http://127.0.0.1:${API_PORT}/api/v1/auth/refresh`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ refreshToken: liveFirm.refreshToken }),
+  });
+  check('suspension ends existing firm sessions', suspendedRefresh.status === 401, String(suspendedRefresh.status));
+  await okafor.getByRole('button', { name: 'Reinstate Okafor & Bello LP' }).click();
+  await okafor.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(platformSecret, 'stepup'));
+  await okafor.getByRole('button', { name: 'Reinstate workspace' }).click();
+  await page.locator('.notice-ok', { hasText: 'is active again' }).waitFor();
+  check(
+    'platform reinstates the workspace',
+    await okafor.locator('.badge-ok', { hasText: 'Active' }).waitFor({ timeout: 10000 }).then(() => true, () => false),
+  );
+  await page.goto(`${WEB}/workspace`);
+  await page.waitForURL('**/platform');
+  check('platform admin is kept out of workspace screens', true);
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForURL(/\/login\?mode=platform/);
+} catch (err) {
+  check('run completed', false, String(err?.stack ?? err).slice(0, 600));
+  await shot('zz-failure').catch(() => {});
+} finally {
+  const cspErrors = consoleErrors.filter((e) => /Content Security Policy|Refused to/i.test(e));
+  check('no CSP violations', cspErrors.length === 0, cspErrors.slice(0, 3).join(' | '));
+  const otherErrors = consoleErrors.filter((e) => !/Failed to load resource/.test(e) && !cspErrors.includes(e));
+  check('no page errors in console', otherErrors.length === 0, otherErrors.slice(0, 3).join(' | '));
+  writeFileSync(path.join(OUT, 'results.json'), JSON.stringify(results, null, 2));
+  console.log(`screenshots: ${OUT}`);
+  await browser.close();
+  try {
+    process.kill(-web.pid, 'SIGTERM');
+  } catch {}
+  await api.close();
+  pg.stop();
+  rmSync(tmpRoot, { recursive: true, force: true });
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  if (failed.length) {
+    console.log('--- web server log tail ---\n' + webLog.slice(-2000));
+  }
+  process.exit(failed.length ? 1 : 0);
+}

@@ -2,9 +2,9 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, type ReactNode } from 'react';
-import { useSession, type SessionMode } from '@/lib/client/session';
-import { Loading } from './ui';
+import { useEffect, useState, type ReactNode } from 'react';
+import { homeFor, useSession, type SessionMode } from '@/lib/client/session';
+import { FlashArea, Loading, useApiQuery } from './ui';
 
 const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
   WORKSPACE: [
@@ -19,7 +19,69 @@ const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
     { href: '/portal', label: 'My matters' },
     { href: '/portal/account', label: 'Account' },
   ],
+  PLATFORM: [
+    { href: '/platform', label: 'Workspaces' },
+    { href: '/platform/account', label: 'Security' },
+  ],
 };
+
+const LOGIN_FOR: Record<SessionMode, string> = {
+  WORKSPACE: '/login',
+  PORTAL: '/login?mode=portal',
+  PLATFORM: '/login?mode=platform',
+};
+
+interface MyWorkspaces {
+  currentTenantId: string;
+  workspaces: Array<{ id: string; name: string; staffRole: string; suspended: boolean }>;
+}
+
+/** Lets staff who belong to several workspaces move between them. */
+function WorkspaceSwitcher() {
+  const { switchWorkspace } = useSession();
+  const router = useRouter();
+  const { data } = useApiQuery<MyWorkspaces>('auth/workspaces');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!data || data.workspaces.length < 2) return null;
+  return (
+    <div className="switcher">
+      <label htmlFor="workspace-switcher" className="visually-hidden">
+        Switch workspace
+      </label>
+      <select
+        id="workspace-switcher"
+        value={data.currentTenantId}
+        disabled={busy}
+        onChange={async (e) => {
+          const id = e.target.value;
+          setBusy(true);
+          setError(null);
+          try {
+            await switchWorkspace(id);
+            router.replace('/workspace');
+          } catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {data.workspaces.map((w) => (
+          <option key={w.id} value={w.id} disabled={w.suspended && w.id !== data.currentTenantId}>
+            {w.name}
+            {w.suspended ? ' (suspended)' : ''}
+          </option>
+        ))}
+      </select>
+      {error ? (
+        <span role="alert" className="switcher-error">
+          {error}
+        </span>
+      ) : null}
+    </div>
+  );
+}
 
 export function Shell({ mode, children }: { mode: SessionMode; children: ReactNode }) {
   const { status, profile, logout } = useSession();
@@ -27,9 +89,9 @@ export function Shell({ mode, children }: { mode: SessionMode; children: ReactNo
   const pathname = usePathname();
 
   useEffect(() => {
-    if (status === 'anonymous') router.replace(`/login${mode === 'PORTAL' ? '?mode=portal' : ''}`);
+    if (status === 'anonymous') router.replace(LOGIN_FOR[mode]);
     else if (status === 'authenticated' && profile && profile.mode !== mode) {
-      router.replace(profile.mode === 'PORTAL' ? '/portal' : '/workspace');
+      router.replace(homeFor(profile.mode));
     }
   }, [status, profile, mode, router]);
 
@@ -41,7 +103,7 @@ export function Shell({ mode, children }: { mode: SessionMode; children: ReactNo
     );
   }
 
-  const home = mode === 'PORTAL' ? '/portal' : '/workspace';
+  const home = homeFor(mode);
   const isCurrent = (href: string) =>
     href === home ? pathname === href : pathname === href || pathname.startsWith(`${href}/`);
 
@@ -51,14 +113,21 @@ export function Shell({ mode, children }: { mode: SessionMode; children: ReactNo
         <div className="shell-inner">
           <Link href={home} className="brand">
             LegalOS
-            <small>{mode === 'PORTAL' ? 'Client portal' : profile.tenant?.name ?? 'Workspace'}</small>
+            <small>
+              {mode === 'PORTAL'
+                ? 'Client portal'
+                : mode === 'PLATFORM'
+                  ? 'Platform admin'
+                  : profile.tenant?.name ?? 'Workspace'}
+            </small>
           </Link>
+          {mode === 'WORKSPACE' ? <WorkspaceSwitcher key={profile.tenant?.id} /> : null}
           <button
             type="button"
             className="btn btn-ghost"
             onClick={async () => {
               await logout();
-              router.replace('/login');
+              router.replace(LOGIN_FOR[mode]);
             }}
           >
             Sign out
@@ -76,9 +145,12 @@ export function Shell({ mode, children }: { mode: SessionMode; children: ReactNo
           ))}
         </ul>
       </nav>
-      <main id="main" className="page">
-        {children}
-      </main>
+      {/* Keyed by workspace so a switch remounts the page and reloads its data. */}
+      <FlashArea resetKey={pathname}>
+        <main id="main" className="page" key={profile.tenant?.id ?? mode}>
+          {children}
+        </main>
+      </FlashArea>
     </>
   );
 }

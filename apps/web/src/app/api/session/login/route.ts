@@ -18,7 +18,7 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ message: 'Invalid JSON body.' }, { status: 400 });
   }
-  const mode = body.mode === 'PORTAL' ? 'PORTAL' : 'WORKSPACE';
+  const mode = body.mode === 'PORTAL' ? 'PORTAL' : body.mode === 'PLATFORM' ? 'PLATFORM' : 'WORKSPACE';
   const payload: Record<string, unknown> = { email: body.email, password: body.password };
   if (typeof body.totpCode === 'string' && body.totpCode) payload.totpCode = body.totpCode;
   if (mode === 'WORKSPACE' && typeof body.tenantId === 'string' && body.tenantId) {
@@ -27,7 +27,11 @@ export async function POST(req: NextRequest) {
 
   const { res, data } = await postApiJson(
     req,
-    mode === 'PORTAL' ? '/api/v1/auth/login-portal' : '/api/v1/auth/login-workspace',
+    mode === 'PORTAL'
+      ? '/api/v1/auth/login-portal'
+      : mode === 'PLATFORM'
+        ? '/api/v1/auth/login-platform'
+        : '/api/v1/auth/login-workspace',
     payload,
   );
   if (!res.ok || !data) return relayError(res.status, data);

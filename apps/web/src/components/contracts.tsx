@@ -172,7 +172,7 @@ function KeyTermsReview({ c, onDone }: { c: ContractItem; onDone: () => Promise<
     governingLaw: p.governingLaw ?? '',
   });
   const [autoRenews, setAutoRenews] = useState<boolean>(Boolean(p.autoRenews));
-  const action = useAction();
+  const action = useAction({ persist: true });
   const decide = (decision: 'EDITED_AND_VERIFIED' | 'REJECTED') =>
     action.run(async () => {
       await api(`matters/${c.matterId}/contracts/${c.id}/key-terms/review`, {
@@ -217,7 +217,7 @@ export function ContractCard({ c, onDone, showMatter }: { c: ContractItem; onDon
   const can = useCan();
   const [reason, setReason] = useState('');
   const [text, setText] = useState('');
-  const action = useAction();
+  const action = useAction({ persist: true });
   const base = `matters/${c.matterId}/contracts/${c.id}`;
   return (
     <li style={{ display: 'block' }}>

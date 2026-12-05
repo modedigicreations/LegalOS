@@ -68,14 +68,26 @@ export interface PortalClaims {
   issuedAt?: number;
 }
 
-export type LegalOsAuthClaims = WorkspaceClaims | PortalClaims;
+/** A platform administrator: manages workspaces, never sees matter contents. */
+export interface PlatformClaims {
+  mode: 'PLATFORM';
+  sub: string;
+  email: string;
+  mfaEnabled: boolean;
+  /** JWT iat (seconds). */
+  issuedAt?: number;
+}
+
+export type LegalOsAuthClaims = WorkspaceClaims | PortalClaims | PlatformClaims;
 
 export const IS_PUBLIC_KEY = 'legalos:public';
 export const IS_PORTAL_KEY = 'legalos:portal';
 export const REQUIRED_PERMS_KEY = 'legalos:perms';
+export const IS_PLATFORM_KEY = 'legalos:platform';
 
 export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
 export const PortalOnly = () => SetMetadata(IS_PORTAL_KEY, true);
+export const PlatformOnly = () => SetMetadata(IS_PLATFORM_KEY, true);
 export const RequirePermissions = (...perms: Permission[]) =>
   SetMetadata(REQUIRED_PERMS_KEY, perms);
 
@@ -98,6 +110,18 @@ export const CurrentPortalUser = createParamDecorator(
       .getRequest<{ user?: LegalOsAuthClaims }>();
     if (!req.user || req.user.mode !== 'PORTAL') {
       throw new UnauthorizedException('Unified Client Portal session required.');
+    }
+    return req.user;
+  },
+);
+
+export const CurrentPlatformUser = createParamDecorator(
+  (_d: unknown, ctx: ExecutionContext): PlatformClaims => {
+    const req = ctx
+      .switchToHttp()
+      .getRequest<{ user?: LegalOsAuthClaims }>();
+    if (!req.user || req.user.mode !== 'PLATFORM') {
+      throw new UnauthorizedException('Platform administrator session required.');
     }
     return req.user;
   },
@@ -308,6 +332,15 @@ export class CryptoService {
     if (payload.mode === 'PORTAL') {
       return {
         mode: 'PORTAL',
+        sub: String(payload.sub),
+        email: String(payload.email),
+        mfaEnabled: Boolean(payload.mfaEnabled),
+        issuedAt: typeof payload.iat === 'number' ? payload.iat : 0,
+      };
+    }
+    if (payload.mode === 'PLATFORM') {
+      return {
+        mode: 'PLATFORM',
         sub: String(payload.sub),
         email: String(payload.email),
         mfaEnabled: Boolean(payload.mfaEnabled),
@@ -602,6 +635,29 @@ export class LegalOsAuthGuard implements CanActivate {
       );
     }
 
+    const isPlatformRoute = this.reflector.getAllAndOverride<boolean>(
+      IS_PLATFORM_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    if (isPlatformRoute) {
+      if (claims.mode !== 'PLATFORM') {
+        throw new ForbiddenException('Endpoint requires a platform administrator session.');
+      }
+      // Live check: removing someone from SUPERADMIN_EMAIL revokes access at once.
+      const adminRes = await this.db.pool.query<{ is_platform_admin: boolean }>(
+        'SELECT is_platform_admin FROM users WHERE id = $1',
+        [claims.sub],
+      );
+      if (!adminRes.rows[0]?.is_platform_admin) {
+        throw new ForbiddenException('PLATFORM_ACCESS_REVOKED: Not a platform administrator.');
+      }
+      req.user = claims;
+      return true;
+    }
+    if (claims.mode === 'PLATFORM') {
+      throw new ForbiddenException('Platform sessions cannot use workspace or portal endpoints.');
+    }
+
     const isPortalRoute = this.reflector.getAllAndOverride<boolean>(
       IS_PORTAL_KEY,
       [context.getHandler(), context.getClass()],
@@ -634,10 +690,17 @@ export class LegalOsAuthGuard implements CanActivate {
     }
 
     // Live staff membership & role check (prevents stale JWT privilege persistence after deactivation/demotion)
-    const liveMemberRes = await this.db.pool.query<{ staff_role: StaffRole }>(
-      'SELECT staff_role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
+    const liveMemberRes = await this.db.pool.query<{ staff_role: StaffRole; suspended: boolean }>(
+      `SELECT tm.staff_role, t.suspended_at IS NOT NULL AS suspended
+         FROM tenant_members tm JOIN tenants t ON t.id = tm.tenant_id
+        WHERE tm.tenant_id = $1 AND tm.user_id = $2 AND tm.is_active = true`,
       [claims.tenantId, claims.sub],
     );
+    if (liveMemberRes.rows[0]?.suspended) {
+      throw new ForbiddenException(
+        'WORKSPACE_SUSPENDED: This workspace has been suspended. Contact LegalOS support.',
+      );
+    }
     const liveRole = liveMemberRes.rows[0]?.staff_role;
     if (!liveRole) {
       throw new UnauthorizedException(

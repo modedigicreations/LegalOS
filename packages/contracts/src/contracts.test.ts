@@ -6,6 +6,10 @@ import {
   hasStaffPermission,
   isAiExtractionHumanVerified,
   requiresMfaStepUp,
+  CreateObligationSchema,
+  FEE_STATUS_TRANSITIONS,
+  RecordFeeEntrySchema,
+  computeTimeFeeMinor,
 } from './index.js';
 
 describe('@legalos/contracts security & guardrail invariants', () => {
@@ -75,5 +79,33 @@ describe('@legalos/contracts security & guardrail invariants', () => {
     assert.equal(hasStaffPermission('PARTNER', 'ethical_wall:manage'), true);
     assert.equal(requiresMfaStepUp('milestone:verify'), true);
     assert.equal(requiresMfaStepUp('matter:read'), false);
+  });
+});
+
+describe('fees and obligations', () => {
+  it('computes time value in minor units, rounded', () => {
+    assert.equal(computeTimeFeeMinor(90, 5_000_000), 7_500_000);
+    assert.equal(computeTimeFeeMinor(7, 100), 12); // 11.67 -> 12
+    assert.equal(computeTimeFeeMinor(1, 0), 0);
+  });
+
+  it('treats PAID and WRITTEN_OFF as final', () => {
+    assert.deepEqual(FEE_STATUS_TRANSITIONS.PAID, []);
+    assert.deepEqual(FEE_STATUS_TRANSITIONS.WRITTEN_OFF, []);
+    assert.ok(FEE_STATUS_TRANSITIONS.INVOICED.includes('UNBILLED'));
+  });
+
+  it('sorts and de-duplicates reminder offsets and validates fee entries', () => {
+    const ob = CreateObligationSchema.parse({
+      title: 'Renew lease',
+      obligationType: 'RENEWAL',
+      dueDateIso: '2027-03-01',
+      reminderOffsetsDays: [1, 30, 7, 30],
+    });
+    assert.deepEqual(ob.reminderOffsetsDays, [30, 7, 1]);
+    assert.equal(
+      RecordFeeEntrySchema.safeParse({ entryType: 'TIME', description: 'Call', workDate: '2026-12-01', minutes: 0, hourlyRateMinor: 1 }).success,
+      false,
+    );
   });
 });

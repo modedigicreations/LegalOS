@@ -139,7 +139,7 @@ export class InfrastructureService {
 
     this.vault = new LocalWormVaultStorage({ vaultRoot, quarantineRoot });
     this.aiAnalyzer = new DeterministicZeroRetentionAiAnalyzer();
-    this.notifications = new PluggableNotificationDispatcher();
+    this.notifications = PluggableNotificationDispatcher.fromEnv(process.env);
   }
 }
 

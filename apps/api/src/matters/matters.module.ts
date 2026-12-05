@@ -23,6 +23,7 @@ import {
   CreateMatterSchema,
   CreateMilestoneSchema,
   CreatePaymentStageSchema,
+  DEFAULT_REMINDER_OFFSETS_DAYS,
   DocumentCategorySchema,
   EthicalWallRuleSchema,
   LEGALOS_NON_RELIANCE_DISCLAIMER,
@@ -54,6 +55,7 @@ import {
   RequirePermissions,
   type WorkspaceClaims,
 } from '../security/security.module.js';
+import { scheduleObligationReminders } from '../obligations/reminder-schedule.js';
 
 const AddTeamMemberSchema = z.object({
   userId: z.string().uuid(),
@@ -565,6 +567,13 @@ export class MattersService {
         // Also remove from matter_team_members if present
         await client.query(
           'DELETE FROM matter_team_members WHERE matter_id = $1 AND user_id = $2',
+          [matterId, parsed.data.excludedUserId],
+        );
+
+        // Walled-off staff stop receiving deadline reminders for this matter.
+        await client.query(
+          `UPDATE reminder_outbox SET status = 'CANCELLED', last_error = 'RECIPIENT_WALLED_OFF'
+            WHERE matter_id = $1 AND recipient_user_id = $2 AND status = 'PENDING'`,
           [matterId, parsed.data.excludedUserId],
         );
 
@@ -1213,13 +1222,20 @@ export class MattersService {
             [finalCategory, aiRow.document_id],
           );
 
+          const matterRefRes = await client.query<{ reference_code: string }>(
+            'SELECT reference_code FROM matters WHERE id = $1',
+            [matterId],
+          );
+          const matterReference = matterRefRes.rows[0]?.reference_code ?? matterId;
           for (const ob of obligationsToMaterialize) {
+            const obDue = new Date(ob.dueDateIso);
             const obRes = await client.query<{ id: string }>(
               `INSERT INTO obligations (
                 tenant_id, matter_id, source_ai_extraction_id, title,
                 obligation_type, due_date, reminder_channels,
-                evidence_document_version_id, verified_human_origin, created_by_user_id
-              ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$7,$8,true,$9)
+                evidence_document_version_id, verified_human_origin, created_by_user_id,
+                responsible_user_id, status
+              ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$7,$8,true,$9,$9,$10)
               RETURNING id`,
               [
                 actor.tenantId,
@@ -1231,14 +1247,23 @@ export class MattersService {
                 ob.reminderChannels,
                 aiRow.document_version_id,
                 actor.sub,
+                obDue.getTime() < Date.now() ? 'OVERDUE' : 'ACTIVE',
               ],
             );
             createdObligationIds.push(obRes.rows[0]!.id);
 
-            await this.infra.notifications.sendObligationReminder({
+            // Reminders go into the durable outbox in this same transaction;
+            // the reminder worker delivers them after commit.
+            await scheduleObligationReminders(client, {
+              tenantId: actor.tenantId,
+              matterId,
+              matterReference,
+              obligationId: obRes.rows[0]!.id,
+              title: ob.title,
+              dueDate: obDue,
               channels: ob.reminderChannels,
-              recipient: actor.email,
-              subject: `[LegalOS Verified Obligation Armed] ${ob.title}`,
+              offsetsDays: [...DEFAULT_REMINDER_OFFSETS_DAYS],
+              recipientUserId: actor.sub,
             });
           }
 

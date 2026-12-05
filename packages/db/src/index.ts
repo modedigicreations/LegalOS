@@ -2,11 +2,17 @@ import pg, { type Pool, type PoolClient } from 'pg';
 import {
   DEV_APP_ROLE_PASSWORD,
   LEGALOS_APP_ROLE_GRANTS_SQL,
+  LEGALOS_ENGINE_SQL,
   LEGALOS_SCHEMA_SQL,
   buildAppRoleGrantsSql,
 } from './migrations.js';
 
-export { LEGALOS_SCHEMA_SQL, LEGALOS_APP_ROLE_GRANTS_SQL, buildAppRoleGrantsSql };
+export {
+  LEGALOS_SCHEMA_SQL,
+  LEGALOS_ENGINE_SQL,
+  LEGALOS_APP_ROLE_GRANTS_SQL,
+  buildAppRoleGrantsSql,
+};
 
 /** The legalos_app password: LEGALOS_APP_DB_PASSWORD, required (and not the dev default) in production. */
 export function resolveAppRolePassword(env: NodeJS.ProcessEnv = process.env): string {
@@ -36,6 +42,7 @@ export async function runMigrations(adminPool: Pool): Promise<void> {
     // One migration at a time across app instances.
     await client.query("SELECT pg_advisory_xact_lock(hashtext('legalos:migrations'))");
     await client.query(LEGALOS_SCHEMA_SQL);
+    await client.query(LEGALOS_ENGINE_SQL);
     await client.query(buildAppRoleGrantsSql(resolveAppRolePassword()));
     await client.query('COMMIT');
   } catch (err) {

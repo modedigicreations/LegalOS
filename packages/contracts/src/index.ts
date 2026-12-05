@@ -85,6 +85,9 @@ export const PermissionSchema = z.enum([
   'portal_intake:review',
   'audit:read',
   'audit:verify',
+  'fee:record',
+  'fee:read',
+  'fee:manage',
 ]);
 export type Permission = z.infer<typeof PermissionSchema>;
 
@@ -109,6 +112,9 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'portal_intake:review',
     'audit:read',
     'audit:verify',
+    'fee:record',
+    'fee:read',
+    'fee:manage',
   ],
   LAWYER: [
     'matter:create',
@@ -126,6 +132,8 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'payment_stage:verify',
     'portal_intake:review',
     'audit:read',
+    'fee:record',
+    'fee:read',
   ],
   PARALEGAL: [
     'matter:read',
@@ -134,6 +142,7 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'vault:read',
     'task:manage',
     'obligation:manage',
+    'fee:record',
   ],
   COMPLIANCE_OFFICER: [
     'matter:create',
@@ -147,6 +156,7 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'milestone:verify',
     'audit:read',
     'audit:verify',
+    'fee:record',
   ],
   FINANCE: [
     'matter:read',
@@ -154,6 +164,8 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'payment_stage:manage',
     'payment_stage:verify',
     'audit:read',
+    'fee:read',
+    'fee:manage',
   ],
 };
 
@@ -574,3 +586,132 @@ export const CreateCrossModuleLinkSchema = z.object({
 export type CreateCrossModuleLinkInput = z.infer<
   typeof CreateCrossModuleLinkSchema
 >;
+
+// ============================================================================
+// OBLIGATION & DEADLINE ENGINE
+// ============================================================================
+
+export const ObligationTypeSchema = z.enum([
+  'FILING',
+  'RENEWAL',
+  'PAYMENT_TERM',
+  'DELIVERABLE',
+  'CONSENT_EXPIRY',
+  'HEARING_DATE',
+]);
+export type ObligationType = z.infer<typeof ObligationTypeSchema>;
+
+export const ObligationStatusSchema = z.enum(['ACTIVE', 'FULFILLED', 'OVERDUE', 'CANCELLED']);
+export type ObligationStatus = z.infer<typeof ObligationStatusSchema>;
+
+/** Days before the due date on which reminders go out. */
+export const DEFAULT_REMINDER_OFFSETS_DAYS = [30, 7, 1] as const;
+
+const ReminderOffsetsSchema = z
+  .array(z.number().int().min(0).max(365))
+  .min(1)
+  .max(6)
+  .transform((v) => [...new Set(v)].sort((a, b) => b - a));
+
+export const CreateObligationSchema = z.object({
+  title: z.string().min(2).max(200),
+  description: z.string().max(2000).optional(),
+  obligationType: ObligationTypeSchema,
+  dueDateIso: IsoTimestampSchema,
+  reminderChannels: z.array(ReminderChannelSchema).min(1).max(3).default(['EMAIL']),
+  reminderOffsetsDays: ReminderOffsetsSchema.default([...DEFAULT_REMINDER_OFFSETS_DAYS]),
+  responsibleUserId: z.string().uuid().optional(),
+  evidenceDocumentVersionId: z.string().uuid().optional(),
+});
+export type CreateObligationInput = z.infer<typeof CreateObligationSchema>;
+
+export const UpdateObligationSchema = z
+  .object({
+    title: z.string().min(2).max(200).optional(),
+    description: z.string().max(2000).optional(),
+    dueDateIso: IsoTimestampSchema.optional(),
+    reminderChannels: z.array(ReminderChannelSchema).min(1).max(3).optional(),
+    reminderOffsetsDays: ReminderOffsetsSchema.optional(),
+    responsibleUserId: z.string().uuid().optional(),
+  })
+  .refine((v) => Object.values(v).some((x) => x !== undefined), {
+    message: 'Provide at least one field to change.',
+  });
+export type UpdateObligationInput = z.infer<typeof UpdateObligationSchema>;
+
+export const FulfilObligationSchema = z.object({
+  evidenceDocumentVersionId: z.string().uuid().optional(),
+  note: z.string().max(1000).optional(),
+});
+
+export const CancelObligationSchema = z.object({
+  reason: z.string().min(5).max(500),
+});
+
+export const ListObligationsQuerySchema = z.object({
+  status: ObligationStatusSchema.optional(),
+  dueWithinDays: z.coerce.number().int().min(0).max(3650).optional(),
+  matterId: z.string().uuid().optional(),
+});
+
+export const UpdateContactPhoneSchema = z.object({
+  /** E.164, e.g. +2348031234567. Used for SMS / WhatsApp reminders. */
+  phoneE164: z
+    .string()
+    .transform((v) => v.replace(/[\s()-]/g, ''))
+    .pipe(z.string().regex(/^\+[1-9]\d{9,14}$/, 'Phone must be in international format, e.g. +2348031234567.'))
+    .nullable(),
+});
+
+// ============================================================================
+// FEES
+// ============================================================================
+
+export const FeeEntryTypeSchema = z.enum(['TIME', 'FIXED_FEE', 'DISBURSEMENT']);
+export type FeeEntryType = z.infer<typeof FeeEntryTypeSchema>;
+
+export const FeeStatusSchema = z.enum(['UNBILLED', 'INVOICED', 'PAID', 'WRITTEN_OFF']);
+export type FeeStatus = z.infer<typeof FeeStatusSchema>;
+
+const FeeCommonSchema = z.object({
+  description: z.string().min(2).max(500),
+  workDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.'),
+  billable: z.boolean().default(true),
+});
+
+export const RecordFeeEntrySchema = z.discriminatedUnion('entryType', [
+  FeeCommonSchema.extend({
+    entryType: z.literal('TIME'),
+    minutes: z.number().int().min(1).max(24 * 60),
+    hourlyRateMinor: z.number().int().min(0).max(1_000_000_000_00),
+  }),
+  FeeCommonSchema.extend({
+    entryType: z.literal('FIXED_FEE'),
+    amountMinor: z.number().int().min(0).max(1_000_000_000_000_00),
+  }),
+  FeeCommonSchema.extend({
+    entryType: z.literal('DISBURSEMENT'),
+    amountMinor: z.number().int().min(0).max(1_000_000_000_000_00),
+    receiptDocumentVersionId: z.string().uuid().optional(),
+  }),
+]);
+export type RecordFeeEntryInput = z.infer<typeof RecordFeeEntrySchema>;
+
+export const UpdateFeeStatusSchema = z.object({
+  status: FeeStatusSchema,
+  invoiceReference: z.string().min(1).max(80).optional(),
+  note: z.string().max(500).optional(),
+});
+
+/** Allowed fee status moves. PAID and WRITTEN_OFF are final. */
+export const FEE_STATUS_TRANSITIONS: Record<FeeStatus, readonly FeeStatus[]> = {
+  UNBILLED: ['INVOICED', 'WRITTEN_OFF'],
+  INVOICED: ['PAID', 'WRITTEN_OFF', 'UNBILLED'],
+  PAID: [],
+  WRITTEN_OFF: [],
+};
+
+/** Time value in minor units, rounded half-up to the nearest minor unit. */
+export function computeTimeFeeMinor(minutes: number, hourlyRateMinor: number): number {
+  return Math.round((minutes * hourlyRateMinor) / 60);
+}

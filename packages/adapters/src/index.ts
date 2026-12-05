@@ -433,38 +433,200 @@ export class DeterministicZeroRetentionAiAnalyzer {
 // 3. PLUGGABLE MULTI-CHANNEL NOTIFICATION DISPATCHER (EMAIL / SMS / WHATSAPP)
 // ============================================================================
 
+export interface OutboundNotification {
+  channel: ReminderChannel;
+  /** Email address for EMAIL; E.164 phone for SMS / WHATSAPP. */
+  to: string;
+  subject: string;
+  body: string;
+  /** Stable per message; providers that support it use it to drop duplicates. */
+  idempotencyKey: string;
+}
+
+export interface NotificationTransport {
+  readonly name: string;
+  send(message: OutboundNotification): Promise<{ providerMessageId: string }>;
+}
+
 export interface DispatchedReminderRecord {
   id: string;
   channel: ReminderChannel;
   recipient: string;
   subject: string;
+  body: string;
+  transport: string;
   dispatchedAtIso: string;
 }
 
-export class PluggableNotificationDispatcher {
-  private readonly outbox: DispatchedReminderRecord[] = [];
+/**
+ * Development / test transport: keeps messages in memory. `failNext(n)` makes
+ * the next n sends throw, to exercise retry handling.
+ */
+export class InMemoryNotificationTransport implements NotificationTransport {
+  readonly name = 'in-memory';
+  readonly sent: OutboundNotification[] = [];
+  private failures = 0;
 
-  async sendObligationReminder(params: {
-    channels: readonly ReminderChannel[];
-    recipient: string;
-    subject: string;
-  }): Promise<DispatchedReminderRecord[]> {
-    const sent: DispatchedReminderRecord[] = [];
-    for (const channel of params.channels) {
-      const record: DispatchedReminderRecord = {
-        id: `${channel.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        channel,
-        recipient: params.recipient,
-        subject: params.subject,
-        dispatchedAtIso: new Date().toISOString(),
-      };
-      this.outbox.push(record);
-      sent.push(record);
-    }
-    return sent;
+  failNext(count: number): void {
+    this.failures = count;
   }
 
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    if (this.failures > 0) {
+      this.failures -= 1;
+      throw new Error('SIMULATED_TRANSPORT_FAILURE');
+    }
+    this.sent.push(message);
+    return { providerMessageId: `mem-${this.sent.length}-${message.idempotencyKey.slice(0, 12)}` };
+  }
+}
+
+type FetchLike = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+
+/** Termii (Nigeria) for SMS and WhatsApp. https://developers.termii.com */
+export class TermiiNotificationTransport implements NotificationTransport {
+  readonly name: string;
+
+  constructor(
+    private readonly opts: {
+      apiKey: string;
+      senderId: string;
+      channel: 'generic' | 'dnd' | 'whatsapp';
+      baseUrl?: string;
+      fetchImpl?: FetchLike;
+    },
+  ) {
+    this.name = `termii-${opts.channel}`;
+  }
+
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    const fetchImpl = this.opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const res = await fetchImpl(`${this.opts.baseUrl ?? 'https://api.ng.termii.com'}/api/sms/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: this.opts.apiKey,
+        to: message.to.replace(/^\+/, ''),
+        from: this.opts.senderId,
+        sms: message.body.slice(0, 900),
+        type: 'plain',
+        channel: this.opts.channel,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      throw new Error(`TERMII_HTTP_${res.status}`);
+    }
+    const json = (await res.json()) as { message_id?: string; code?: string; message?: string };
+    if (!json.message_id) {
+      throw new Error(`TERMII_REJECTED: ${String(json.message ?? json.code ?? 'no message_id')}`);
+    }
+    return { providerMessageId: String(json.message_id) };
+  }
+}
+
+/**
+ * Posts each message as signed JSON to an HTTPS endpoint (e.g. your mail
+ * service or an automation hook). Header X-LegalOS-Signature is
+ * hex HMAC-SHA256 of the raw body using the shared secret.
+ */
+export class SignedWebhookNotificationTransport implements NotificationTransport {
+  readonly name = 'webhook';
+
+  constructor(
+    private readonly opts: { url: string; secret: string; fetchImpl?: FetchLike },
+  ) {
+    if (!/^https:\/\//.test(opts.url) && !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(opts.url)) {
+      throw new Error('Notification webhook URL must use HTTPS.');
+    }
+  }
+
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    const { createHmac } = await import('node:crypto');
+    const body = JSON.stringify(message);
+    const signature = createHmac('sha256', this.opts.secret).update(body).digest('hex');
+    const fetchImpl = this.opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const res = await fetchImpl(this.opts.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-LegalOS-Signature': signature,
+        'Idempotency-Key': message.idempotencyKey,
+      },
+      body,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`WEBHOOK_HTTP_${res.status}`);
+    return { providerMessageId: `webhook-${message.idempotencyKey}` };
+  }
+}
+
+/** Routes each message to the transport configured for its channel. */
+export class PluggableNotificationDispatcher {
+  private readonly log: DispatchedReminderRecord[] = [];
+  private readonly transports: Record<ReminderChannel, NotificationTransport>;
+
+  constructor(transports: Partial<Record<ReminderChannel, NotificationTransport>> = {}) {
+    const fallback = new InMemoryNotificationTransport();
+    this.transports = {
+      EMAIL: transports.EMAIL ?? fallback,
+      SMS: transports.SMS ?? fallback,
+      WHATSAPP: transports.WHATSAPP ?? fallback,
+    };
+  }
+
+  /** Builds transports from env: TERMII_API_KEY / TERMII_SENDER_ID, NOTIFY_EMAIL_WEBHOOK_URL / _SECRET. */
+  static fromEnv(env: Record<string, string | undefined>): PluggableNotificationDispatcher {
+    const t: Partial<Record<ReminderChannel, NotificationTransport>> = {};
+    if (env.TERMII_API_KEY && env.TERMII_SENDER_ID) {
+      const base = env.TERMII_BASE_URL;
+      t.SMS = new TermiiNotificationTransport({
+        apiKey: env.TERMII_API_KEY,
+        senderId: env.TERMII_SENDER_ID,
+        channel: 'dnd',
+        baseUrl: base,
+      });
+      t.WHATSAPP = new TermiiNotificationTransport({
+        apiKey: env.TERMII_API_KEY,
+        senderId: env.TERMII_WHATSAPP_SENDER_ID ?? env.TERMII_SENDER_ID,
+        channel: 'whatsapp',
+        baseUrl: base,
+      });
+    }
+    if (env.NOTIFY_EMAIL_WEBHOOK_URL && env.NOTIFY_EMAIL_WEBHOOK_SECRET) {
+      t.EMAIL = new SignedWebhookNotificationTransport({
+        url: env.NOTIFY_EMAIL_WEBHOOK_URL,
+        secret: env.NOTIFY_EMAIL_WEBHOOK_SECRET,
+      });
+    }
+    return new PluggableNotificationDispatcher(t);
+  }
+
+  transportFor(channel: ReminderChannel): NotificationTransport {
+    return this.transports[channel];
+  }
+
+  async dispatch(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    const transport = this.transports[message.channel];
+    const result = await transport.send(message);
+    this.log.push({
+      id: result.providerMessageId,
+      channel: message.channel,
+      recipient: message.to,
+      subject: message.subject,
+      body: message.body,
+      transport: transport.name,
+      dispatchedAtIso: new Date().toISOString(),
+    });
+    if (this.log.length > 1000) this.log.splice(0, this.log.length - 1000);
+    return result;
+  }
+
+  /** Recent dispatches from this process (diagnostics / tests). */
   getOutboxSnapshot(): readonly DispatchedReminderRecord[] {
-    return [...this.outbox];
+    return [...this.log];
   }
 }

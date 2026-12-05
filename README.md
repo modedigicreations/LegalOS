@@ -28,3 +28,23 @@ npm run test:security
 npm run dev:api
 npm run dev:web
 ```
+
+## Web app ↔ API
+
+The browser only talks to the web app's own origin. The web app's server-side routes
+hold the session and forward API calls:
+
+- `/api/session/{login,register,refresh,logout}` — keep the refresh token in an
+  httpOnly, `SameSite=Strict` cookie (`__Host-` prefixed in production). The page only
+  ever holds the 15-minute access token, in memory. Logout revokes the token family.
+- `/api/backend/*` — forwards to `/api/v1/*` with the bearer token and any
+  `X-Step-Up-Token`; session endpoints are not reachable through it. When the API asks
+  for MFA step-up, the page prompts for an authenticator code and retries.
+
+Settings:
+
+| Variable | Where | Default | Purpose |
+| --- | --- | --- | --- |
+| `LEGALOS_API_URL` | web | `http://127.0.0.1:4200` | Where the web server reaches the API |
+| `LEGALOS_WEB_FORWARD_CLIENT_IP` | web | unset | `true` to pass the client IP on (only behind a proxy that sets `X-Forwarded-For`) |
+| `TRUST_PROXY` | api | unset | Express `trust proxy` value, e.g. `loopback`, so per-IP rate limits see real clients |

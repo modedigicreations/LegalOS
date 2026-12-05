@@ -13,7 +13,7 @@ const nextConfig = {
               "script-src 'self' 'unsafe-inline'",
               "style-src 'self' 'unsafe-inline'",
               "img-src 'self' data:",
-              "connect-src 'self' http://localhost:4200 http://127.0.0.1:4200",
+              "connect-src 'self'",
               "object-src 'none'",
               "base-uri 'none'",
               "frame-ancestors 'none'",

@@ -101,5 +101,9 @@ API mounted at `/data`:
 | `SUPERADMIN_EMAIL`, `SUPERADMIN_INITIAL_PASSWORD` | see above |
 | `TERMII_*`, `NOTIFY_EMAIL_WEBHOOK_*` | optional; reminders are queued but not sent without them |
 
-Web service: `LEGALOS_API_URL=http://${{@legalos/api.RAILWAY_PRIVATE_DOMAIN}}:4200`
-and `LEGALOS_WEB_FORWARD_CLIENT_IP=true`.
+Web service: `LEGALOS_API_URL=http://${{@legalos/api.RAILWAY_PRIVATE_DOMAIN}}:4200`,
+`LEGALOS_WEB_FORWARD_CLIENT_IP=true`, and once a custom domain is attached
+`LEGALOS_PUBLIC_URL=https://your-domain` — page visits on any other hostname
+(e.g. the `*.up.railway.app` address) then get a 308 redirect to it, and it is
+used for canonical links, `robots.txt` and `sitemap.xml` (read at build time,
+so redeploy after changing it). Set the API's `CORS_ORIGINS` to the same URL.

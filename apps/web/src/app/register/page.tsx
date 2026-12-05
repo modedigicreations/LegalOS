@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { BackHome } from '@/components/landing/SiteChrome';
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
@@ -62,6 +63,7 @@ export default function RegisterPage() {
 
   return (
     <main id="main" className="auth-wrap">
+      <BackHome />
       <h1 id="main-heading">Create a workspace</h1>
       <p className="hint">You&apos;ll be the managing partner and can invite your team afterwards.</p>
       <form

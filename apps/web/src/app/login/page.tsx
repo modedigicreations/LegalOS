@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { BackHome } from '@/components/landing/SiteChrome';
 import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { homeFor, useSession, type SessionMode } from '@/lib/client/session';
@@ -174,6 +175,7 @@ function LoginForm() {
 export default function LoginPage() {
   return (
     <main id="main" className="auth-wrap">
+      <BackHome />
       <Suspense fallback={<Loading />}>
         <LoginForm />
       </Suspense>

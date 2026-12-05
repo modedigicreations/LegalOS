@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { LEGALOS_NON_RELIANCE_DISCLAIMER } from '@legalos/contracts';
-import { COMPANY, DocumentPage, LEGAL_EMAIL } from '@/components/landing/SiteChrome';
+import { COMPANY, COMPANY_ADDRESS, COMPANY_RC, DocumentPage, LEGAL_EMAIL } from '@/components/landing/SiteChrome';
 
 export const metadata: Metadata = {
   title: 'Terms of use — LegalOS',
@@ -47,7 +47,8 @@ export default function TermsPage() {
       <section id="agreement" aria-labelledby="agreement-h">
         <h2 id="agreement-h">1. These terms</h2>
         <p>
-          “MODE”, “we” and “us” mean {COMPANY}. A “workspace” is the firm or business account that subscribes to
+          “MODE”, “we” and “us” mean {COMPANY}, a company incorporated in Nigeria ({COMPANY_RC}) whose address is{' '}
+          {COMPANY_ADDRESS}. A “workspace” is the firm or business account that subscribes to
           LegalOS; the person who creates it confirms they are authorised to accept these terms on the workspace’s behalf.
           “You” means the workspace and each person who uses LegalOS, including staff and portal users. If a workspace has
           signed a separate written agreement with MODE, that agreement takes priority where it conflicts with these terms.
@@ -263,7 +264,8 @@ export default function TermsPage() {
       <section id="contact" aria-labelledby="contact-h">
         <h2 id="contact-h">19. Contact</h2>
         <p>
-          {COMPANY} — <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>.
+          {COMPANY} ({COMPANY_RC}), {COMPANY_ADDRESS}. Email{' '}
+          <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>. Legal notices may be sent to that address or email.
         </p>
       </section>
     </DocumentPage>

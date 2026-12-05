@@ -3,8 +3,20 @@ import type { ReactNode } from 'react';
 import { LandingNav } from './LandingNav';
 
 export const COMPANY = 'MODE Digital Creations Limited';
+export const COMPANY_RC = 'RC 1694456';
+export const COMPANY_ADDRESS =
+  'No 5 Ordu Street, Rumuola/Stadium Link Road, Rumuola, Port Harcourt, Rivers State, Nigeria';
 /** Mailbox for privacy requests and legal notices. */
-export const LEGAL_EMAIL = 'legal@legabriefcase.org';
+export const LEGAL_EMAIL = 'legal@modedigitalcreations.ng';
+
+/** "← LegalOS home" link for the stand-alone sign-in and sign-up pages. */
+export function BackHome() {
+  return (
+    <Link href="/" className="auth-home">
+      <span aria-hidden="true">←</span> Back to LegalOS home
+    </Link>
+  );
+}
 
 export function SiteHeader() {
   return (

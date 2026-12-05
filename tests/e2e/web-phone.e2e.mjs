@@ -155,6 +155,10 @@ try {
   await page.getByRole('navigation', { name: 'Account' }).getByRole('link', { name: 'Sign in' }).click();
   await page.waitForURL(/\/login/);
   await shot('01-login');
+  await page.getByRole('link', { name: /Back to LegalOS home/ }).click();
+  await page.getByRole('heading', { level: 1, name: /Every matter, deadline and document/ }).waitFor();
+  check('sign-in page links back to the landing page', true);
+  await page.goto(`${WEB}/login`);
   await noOverflow('login');
   await page.getByRole('link', { name: 'Create a workspace' }).click();
   await page.getByLabel('Firm or business name', { exact: true }).fill('Okafor & Bello LP');

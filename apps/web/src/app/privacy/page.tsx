@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { COMPANY, DocumentPage, LEGAL_EMAIL } from '@/components/landing/SiteChrome';
+import { COMPANY, COMPANY_ADDRESS, COMPANY_RC, DocumentPage, LEGAL_EMAIL } from '@/components/landing/SiteChrome';
 
 export const metadata: Metadata = {
   title: 'Privacy policy — LegalOS',
@@ -43,8 +43,9 @@ export default function PrivacyPage() {
       <section id="who" aria-labelledby="who-h">
         <h2 id="who-h">1. Who we are</h2>
         <p>
-          LegalOS is a product of {COMPANY} (“MODE”, “we”, “us”), a company incorporated in Nigeria. You can reach us
-          about anything in this policy at <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>.
+          LegalOS is a product of {COMPANY} (“MODE”, “we”, “us”), a company incorporated in Nigeria ({COMPANY_RC}),
+          of {COMPANY_ADDRESS}. You can reach us about anything in this policy at{' '}
+          <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>.
         </p>
       </section>
 
@@ -268,7 +269,8 @@ export default function PrivacyPage() {
       <section id="contact" aria-labelledby="contact-h">
         <h2 id="contact-h">14. Contact and complaints</h2>
         <p>
-          {COMPANY} — email <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>. If you are not satisfied with our
+          {COMPANY} ({COMPANY_RC}), {COMPANY_ADDRESS}. Email{' '}
+          <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>. If you are not satisfied with our
           response, you may complain to the Nigeria Data Protection Commission (ndpc.gov.ng).
         </p>
         <p>

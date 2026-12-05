@@ -2,6 +2,7 @@ import { chmod, mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   DocumentCategory,
+  ProposedContractKeyTerms,
   ReminderChannel,
 } from '@legalos/contracts';
 import { sha256Hex, verifySha256Integrity } from '@legalos/crypto';
@@ -297,8 +298,165 @@ export interface QuarantinedAiProposal {
   sourceCitations: Array<{ field: string; snippet: string }>;
 }
 
+const MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december',
+];
+const NUMBER_WORDS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, fourteen: 14, fifteen: 15, twenty: 20, thirty: 30, sixty: 60,
+  ninety: 90, eighteen: 18, twenty_four: 24, thirty_six: 36, forty_five: 45, hundred_twenty: 120,
+};
+
+function toNumber(word: string | undefined, digits: string | undefined): number | null {
+  if (digits && /^\d+$/.test(digits)) return Number(digits);
+  if (!word) return null;
+  if (/^\d+$/.test(word)) return Number(word);
+  const key = word.toLowerCase().replace(/[\s-]+/g, '_').replace(/_and_/g, '_');
+  return NUMBER_WORDS[key] ?? null;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** ISO, "1st January 2026", "January 1, 2026" or DD/MM/YYYY (Nigerian order). */
+export function parseLegalDate(raw: string): string | null {
+  const t = raw.trim();
+  let m = t.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = t.match(/^(\d{1,2})(?:st|nd|rd|th)?(?:\s+day\s+of)?\s+([A-Za-z]+),?\s+(\d{4})$/i);
+  if (m) {
+    const mi = MONTHS.indexOf(m[2]!.toLowerCase());
+    if (mi >= 0) return `${m[3]}-${pad2(mi + 1)}-${pad2(Number(m[1]))}`;
+  }
+  m = t.match(/^([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/);
+  if (m) {
+    const mi = MONTHS.indexOf(m[1]!.toLowerCase());
+    if (mi >= 0) return `${m[3]}-${pad2(mi + 1)}-${pad2(Number(m[2]))}`;
+  }
+  m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m && Number(m[2]) <= 12) return `${m[3]}-${pad2(Number(m[2]))}-${pad2(Number(m[1]))}`;
+  return null;
+}
+
+/** Adds months then subtracts a day: a 12-month term from 2026-01-01 ends 2026-12-31. */
+export function addTermToDate(isoDate: string, months: number): string {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  if (day > lastDay) {
+    d.setUTCDate(lastDay); // e.g. 31 Jan + 1 month ends on the last day of February
+  } else {
+    d.setUTCDate(day - 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+const DATE_TOKEN =
+  '(\\d{4}-\\d{2}-\\d{2}|\\d{1,2}(?:st|nd|rd|th)?(?:\\s+day\\s+of)?\\s+[A-Za-z]+,?\\s+\\d{4}|[A-Za-z]+\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{4}|\\d{1,2}\\/\\d{1,2}\\/\\d{4})';
+const NUM_TOKEN = '([A-Za-z]+(?:[\\s-][A-Za-z]+)?|\\d+)\\s*(?:\\((\\d+)\\))?';
+
+export function extractContractKeyTermsFromText(text: string): ProposedContractKeyTerms {
+  const corpus = text.replace(/\s+/g, ' ');
+  const citations: Array<{ field: string; excerpt: string }> = [];
+  const cite = (field: string, m: RegExpMatchArray | null) => {
+    if (m && m.index !== undefined) {
+      citations.push({ field, excerpt: corpus.slice(Math.max(0, m.index - 20), m.index + m[0].length + 20).trim() });
+    }
+  };
+
+  const effM = corpus.match(new RegExp(`(?:effective|commencement|start)\\s+date[^0-9A-Za-z]{0,10}(?:shall be|is|of|:)?\\s*(?:the\\s+)?${DATE_TOKEN}`, 'i'))
+    ?? corpus.match(new RegExp(`(?:commenc\\w*|effective)\\s+(?:on|from)\\s+(?:the\\s+)?${DATE_TOKEN}`, 'i'));
+  const effectiveDate = effM ? parseLegalDate(effM[1]!) : null;
+  if (effectiveDate) cite('effectiveDate', effM);
+
+  const expM = corpus.match(new RegExp(`(?:expir\\w*|terminat\\w*|end)\\s+(?:date\\s+)?(?:on|is|shall be|:)?\\s*(?:the\\s+)?${DATE_TOKEN}`, 'i'));
+  let expiryDate = expM ? parseLegalDate(expM[1]!) : null;
+  if (expiryDate) cite('expiryDate', expM);
+
+  const termM = corpus.match(new RegExp(`(?:term|period|duration)\\s+of\\s+${NUM_TOKEN}\\s*(year|month)s?`, 'i'));
+  let termMonths: number | null = null;
+  if (termM) {
+    const n = toNumber(termM[1], termM[2]);
+    if (n) {
+      termMonths = /year/i.test(termM[3]!) ? n * 12 : n;
+      cite('termMonths', termM);
+    }
+  }
+  if (!expiryDate && effectiveDate && termMonths) expiryDate = addTermToDate(effectiveDate, termMonths);
+
+  const autoM = corpus.match(/(automatically\s+(?:be\s+)?renew\w*|auto-?renew\w*|renew\w*\s+automatically|tacit(?:ly)?\s+renew\w*)/i);
+  const autoRenews = autoM ? true : null;
+  if (autoM) cite('autoRenews', autoM);
+
+  const renM = corpus.match(new RegExp(`renew\\w*\\s+(?:automatically\\s+)?for\\s+(?:a\\s+|an\\s+)?(?:further|successive|additional)?\\s*(?:periods?|terms?)?\\s*(?:of\\s+)?${NUM_TOKEN}\\s*(year|month)s?`, 'i'));
+  let renewalTermMonths: number | null = null;
+  if (renM) {
+    const n = toNumber(renM[1], renM[2]);
+    if (n) {
+      renewalTermMonths = /year/i.test(renM[3]!) ? n * 12 : n;
+      cite('renewalTermMonths', renM);
+    }
+  }
+
+  const noticeM = corpus.match(new RegExp(`${NUM_TOKEN}\\s*days'?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?notice`, 'i'))
+    ?? corpus.match(new RegExp(`notice\\s+(?:period\\s+)?of\\s+(?:not\\s+less\\s+than\\s+)?${NUM_TOKEN}\\s*days`, 'i'));
+  let noticePeriodDays: number | null = null;
+  if (noticeM) {
+    noticePeriodDays = toNumber(noticeM[1], noticeM[2]);
+    if (noticePeriodDays !== null) cite('noticePeriodDays', noticeM);
+  }
+
+  const lawM = corpus.match(/governed\s+by\s+(?:and\s+construed\s+in\s+accordance\s+with\s+)?the\s+laws?\s+of\s+(?:the\s+)?([A-Z][A-Za-z ]{2,60}?)(?=[.,;]|\s+and\s|$)/);
+  const governingLaw = lawM ? lawM[1]!.trim() : null;
+  if (lawM) cite('governingLaw', lawM);
+
+  let contractValueMinor: number | null = null;
+  let currency: string | null = null;
+  const valM = corpus.match(/(₦|NGN|N|US\$|USD|\$|£|GBP|€|EUR)\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2}))?/);
+  if (valM) {
+    const sym = valM[1]!;
+    currency = /₦|NGN|^N$/.test(sym) ? 'NGN' : /£|GBP/.test(sym) ? 'GBP' : /€|EUR/.test(sym) ? 'EUR' : 'USD';
+    contractValueMinor = Number(valM[2]!.replace(/,/g, '')) * 100 + Number(valM[3] ?? 0);
+    cite('contractValueMinor', valM);
+  }
+
+  const parties: string[] = [];
+  const betweenM = corpus.match(/\b[Bb](?:etween|ETWEEN)\s*:?\s*([A-Z][A-Za-z0-9&.,' -]{2,100}?)\s*(?:\([^)]*\)\s*)?,?\s+(?:and|AND)\s+([A-Z][A-Za-z0-9&.,' -]{2,100}?)\s*(?:\(|[.;]|$)/);
+  if (betweenM) {
+    for (const p of [betweenM[1], betweenM[2]]) {
+      const name = p!.replace(/[,\s]+$/, '').trim();
+      if (name && !parties.includes(name)) parties.push(name);
+    }
+    cite('parties', betweenM);
+  }
+
+  return {
+    parties,
+    effectiveDate,
+    expiryDate,
+    termMonths,
+    autoRenews,
+    renewalTermMonths,
+    noticePeriodDays,
+    governingLaw,
+    contractValueMinor,
+    currency,
+    citations,
+  };
+}
+
 export class DeterministicZeroRetentionAiAnalyzer {
   public readonly providerName = 'legalos-zero-retention-analyzer-v1';
+
+  /**
+   * Proposes key terms from contract text with deterministic pattern rules.
+   * Output is a proposal only; LegalOS stores it for human review.
+   */
+  extractContractKeyTerms(text: string): ProposedContractKeyTerms {
+    return extractContractKeyTermsFromText(text);
+  }
 
   analyzeDocument(params: {
     title: string;

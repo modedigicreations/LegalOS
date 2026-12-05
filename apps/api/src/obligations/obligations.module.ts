@@ -40,7 +40,11 @@ import {
   RequirePermissions,
   type WorkspaceClaims,
 } from '../security/security.module.js';
-import { cancelPendingReminders, scheduleObligationReminders } from './reminder-schedule.js';
+import {
+  assertEligibleResponsible,
+  cancelPendingReminders,
+  scheduleObligationReminders,
+} from './reminder-schedule.js';
 
 const DAY_MS = 86_400_000;
 
@@ -110,39 +114,6 @@ export class ObligationsService {
     private readonly audit: AuditLedgerService,
   ) {}
 
-  /** The person reminded must be an active member who can see the matter. */
-  private async assertEligibleResponsible(
-    client: PoolClient,
-    actor: WorkspaceClaims,
-    matter: MatterRow,
-    userId: string,
-  ): Promise<void> {
-    const member = await client.query<{ staff_role: string }>(
-      'SELECT staff_role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
-      [actor.tenantId, userId],
-    );
-    const role = member.rows[0]?.staff_role;
-    if (!role) {
-      throw new BadRequestException('Responsible user must be an active member of this workspace.');
-    }
-    const walled = await client.query(
-      'SELECT 1 FROM matter_ethical_walls WHERE matter_id = $1 AND excluded_user_id = $2',
-      [matter.id, userId],
-    );
-    if (walled.rows.length > 0) {
-      throw new BadRequestException('Responsible user is behind an ethical wall on this matter.');
-    }
-    if (matter.is_restricted && role !== 'MANAGING_PARTNER' && matter.created_by_user_id !== userId) {
-      const team = await client.query(
-        'SELECT 1 FROM matter_team_members WHERE matter_id = $1 AND user_id = $2',
-        [matter.id, userId],
-      );
-      if (team.rows.length === 0) {
-        throw new BadRequestException('Responsible user is not on this restricted matter team.');
-      }
-    }
-  }
-
   private async lockObligation(
     client: PoolClient,
     matterId: string,
@@ -165,7 +136,7 @@ export class ObligationsService {
       async (client) => {
         const matter = await loadMatter(client, matterId);
         const responsible = input.responsibleUserId ?? actor.sub;
-        await this.assertEligibleResponsible(client, actor, matter, responsible);
+        await assertEligibleResponsible(client, actor.tenantId, matter, responsible);
         const evidenceSha = await assertEvidenceInMatter(client, matterId, input.evidenceDocumentVersionId);
 
         const obRes = await client.query<{ id: string; status: string }>(
@@ -254,7 +225,7 @@ export class ObligationsService {
         }
         const responsible = input.responsibleUserId ?? ob.responsible_user_id ?? ob.created_by_user_id;
         if (input.responsibleUserId) {
-          await this.assertEligibleResponsible(client, actor, matter, input.responsibleUserId);
+          await assertEligibleResponsible(client, actor.tenantId, matter, input.responsibleUserId);
         }
         const dueDate = input.dueDateIso ? new Date(input.dueDateIso) : new Date(ob.due_date);
         const status = dueDate.getTime() < Date.now() ? 'OVERDUE' : 'ACTIVE';

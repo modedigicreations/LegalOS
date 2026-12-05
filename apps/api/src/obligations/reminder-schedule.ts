@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import type { ReminderChannel } from '@legalos/contracts';
 
@@ -122,4 +123,41 @@ export async function scheduleObligationReminders(
     }
   }
   return { queued, skippedNoAddress };
+}
+
+/**
+ * The person an obligation is assigned to (and reminded) must be an active
+ * member of the workspace who is not walled off from the matter and, for a
+ * restricted matter, is on its team (or is a managing partner / its creator).
+ */
+export async function assertEligibleResponsible(
+  client: PoolClient,
+  tenantId: string,
+  matter: { id: string; is_restricted: boolean; created_by_user_id: string },
+  userId: string,
+): Promise<void> {
+  const member = await client.query<{ staff_role: string }>(
+    'SELECT staff_role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2 AND is_active = true',
+    [tenantId, userId],
+  );
+  const role = member.rows[0]?.staff_role;
+  if (!role) {
+    throw new BadRequestException('Responsible user must be an active member of this workspace.');
+  }
+  const walled = await client.query(
+    'SELECT 1 FROM matter_ethical_walls WHERE matter_id = $1 AND excluded_user_id = $2',
+    [matter.id, userId],
+  );
+  if (walled.rows.length > 0) {
+    throw new BadRequestException('Responsible user is behind an ethical wall on this matter.');
+  }
+  if (matter.is_restricted && role !== 'MANAGING_PARTNER' && matter.created_by_user_id !== userId) {
+    const team = await client.query(
+      'SELECT 1 FROM matter_team_members WHERE matter_id = $1 AND user_id = $2',
+      [matter.id, userId],
+    );
+    if (team.rows.length === 0) {
+      throw new BadRequestException('Responsible user is not on this restricted matter team.');
+    }
+  }
 }

@@ -1,6 +1,7 @@
 import { Controller, Get, Module } from '@nestjs/common';
 import { LEGALOS_NON_RELIANCE_DISCLAIMER } from '@legalos/contracts';
 import { AuthModule } from './auth/auth.module.js';
+import { ContractsModule } from './contracts/contracts.module.js';
 import { MattersModule } from './matters/matters.module.js';
 import { ObligationsModule } from './obligations/obligations.module.js';
 import { PortalModule } from './portal/portal.module.js';
@@ -21,7 +22,14 @@ export class HealthController {
 }
 
 @Module({
-  imports: [SecurityModule, AuthModule, MattersModule, ObligationsModule, PortalModule],
+  imports: [
+    SecurityModule,
+    AuthModule,
+    MattersModule,
+    ObligationsModule,
+    ContractsModule,
+    PortalModule,
+  ],
   controllers: [HealthController],
 })
 export class AppModule {}

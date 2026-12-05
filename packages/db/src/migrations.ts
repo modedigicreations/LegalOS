@@ -730,6 +730,7 @@ CREATE POLICY matters_workspace_select ON matters
   FOR SELECT USING (
     can_workspace_read_matter_row(tenant_id, id, is_restricted, created_by_user_id)
     OR can_portal_access_matter(id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
   );
 
 DROP POLICY IF EXISTS matters_workspace_insert ON matters;
@@ -838,8 +839,14 @@ CREATE POLICY tasks_workspace_only ON tasks
 
 DROP POLICY IF EXISTS obligations_workspace_only ON obligations;
 CREATE POLICY obligations_workspace_only ON obligations
-  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
-  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  );
 
 DROP POLICY IF EXISTS milestones_select ON milestones;
 CREATE POLICY milestones_select ON milestones
@@ -926,13 +933,13 @@ CREATE POLICY payment_stages_update ON payment_stages
 DROP POLICY IF EXISTS audit_events_select ON audit_events;
 CREATE POLICY audit_events_select ON audit_events
   FOR SELECT USING (
-    app_mode() IN ('WORKSPACE', 'BOOTSTRAP') AND tenant_id = app_tenant_id()
+    app_mode() IN ('WORKSPACE', 'BOOTSTRAP', 'SYSTEM') AND tenant_id = app_tenant_id()
   );
 
 DROP POLICY IF EXISTS audit_events_insert ON audit_events;
 CREATE POLICY audit_events_insert ON audit_events
   FOR INSERT WITH CHECK (
-    (app_mode() IN ('WORKSPACE', 'BOOTSTRAP') AND tenant_id = app_tenant_id())
+    (app_mode() IN ('WORKSPACE', 'BOOTSTRAP', 'SYSTEM') AND tenant_id = app_tenant_id())
     OR (
       app_mode() = 'PORTAL'
       AND matter_id IS NOT NULL
@@ -970,6 +977,9 @@ REVOKE DELETE ON matter_ethical_walls FROM legalos_app;
 -- Fee ledger rows are never deleted (write off instead); outbox rows are history
 REVOKE DELETE ON fee_entries FROM legalos_app;
 REVOKE DELETE ON reminder_outbox FROM legalos_app;
+-- Contracts are terminated, never deleted; templates are deactivated
+REVOKE DELETE ON contracts FROM legalos_app;
+REVOKE DELETE ON contract_templates FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -1027,8 +1037,14 @@ ALTER TABLE reminder_outbox ENABLE ROW LEVEL SECURITY;
 ALTER TABLE reminder_outbox FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS reminder_outbox_workspace ON reminder_outbox;
 CREATE POLICY reminder_outbox_workspace ON reminder_outbox
-  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
-  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  );
 
 CREATE TABLE IF NOT EXISTS fee_entries (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1229,4 +1245,86 @@ BEGIN
   RETURN v_status;
 END;
 $$;
+`;
+
+/**
+ * Contracts module: firm templates and the contracts register.
+ * SYSTEM mode (tenant-bound, no user) is used only by the contract lifecycle
+ * worker for expiry and auto-renewal.
+ */
+export const LEGALOS_CONTRACTS_SQL = `
+CREATE TABLE IF NOT EXISTS contract_templates (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  contract_type text NOT NULL,
+  description text,
+  body text NOT NULL,
+  placeholders text[] NOT NULL DEFAULT '{}'::text[],
+  version integer NOT NULL DEFAULT 1,
+  supersedes_template_id uuid REFERENCES contract_templates(id),
+  is_active boolean NOT NULL DEFAULT true,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS contract_templates_tenant_idx ON contract_templates (tenant_id, is_active);
+
+ALTER TABLE contract_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contract_templates FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS contract_templates_tenant ON contract_templates;
+CREATE POLICY contract_templates_tenant ON contract_templates
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+CREATE TABLE IF NOT EXISTS contracts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  contract_type text NOT NULL,
+  counterparty_name text NOT NULL,
+  status text NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'ACTIVE', 'EXPIRED', 'TERMINATED')),
+  template_id uuid REFERENCES contract_templates(id),
+  document_id uuid REFERENCES documents(id),
+  owner_user_id uuid NOT NULL REFERENCES users(id),
+  effective_date date,
+  expiry_date date,
+  auto_renews boolean NOT NULL DEFAULT false,
+  renewal_term_months integer CHECK (renewal_term_months IS NULL OR renewal_term_months BETWEEN 1 AND 120),
+  notice_period_days integer CHECK (notice_period_days IS NULL OR notice_period_days BETWEEN 0 AND 730),
+  renewal_count integer NOT NULL DEFAULT 0,
+  contract_value_minor bigint CHECK (contract_value_minor IS NULL OR contract_value_minor >= 0),
+  currency text NOT NULL,
+  governing_law text,
+  alert_offsets_days integer[] NOT NULL DEFAULT ARRAY[90, 30, 7],
+  key_terms_status text NOT NULL DEFAULT 'NONE' CHECK (
+    key_terms_status IN ('NONE', 'PENDING_REVIEW', 'VERIFIED', 'EDITED_AND_VERIFIED', 'REJECTED')
+  ),
+  proposed_key_terms jsonb,
+  verified_key_terms jsonb,
+  key_terms_reviewed_by_user_id uuid REFERENCES users(id),
+  key_terms_reviewed_at timestamptz,
+  expiry_obligation_id uuid REFERENCES obligations(id),
+  notice_obligation_id uuid REFERENCES obligations(id),
+  status_note text,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (expiry_date IS NULL OR effective_date IS NULL OR expiry_date >= effective_date)
+);
+CREATE INDEX IF NOT EXISTS contracts_register_idx ON contracts (tenant_id, status, expiry_date);
+CREATE INDEX IF NOT EXISTS contracts_matter_idx ON contracts (matter_id);
+
+ALTER TABLE contracts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contracts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS contracts_workspace ON contracts;
+CREATE POLICY contracts_workspace ON contracts
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  );
 `;

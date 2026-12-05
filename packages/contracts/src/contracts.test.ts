@@ -10,6 +10,8 @@ import {
   FEE_STATUS_TRANSITIONS,
   RecordFeeEntrySchema,
   computeTimeFeeMinor,
+  extractTemplatePlaceholders,
+  renderContractTemplate,
 } from './index.js';
 
 describe('@legalos/contracts security & guardrail invariants', () => {
@@ -106,6 +108,24 @@ describe('fees and obligations', () => {
     assert.equal(
       RecordFeeEntrySchema.safeParse({ entryType: 'TIME', description: 'Call', workDate: '2026-12-01', minutes: 0, hourlyRateMinor: 1 }).success,
       false,
+    );
+  });
+});
+
+describe('contract templates', () => {
+  it('finds placeholders once each and fills them', () => {
+    const body = 'Between {{ client }} and {{counterparty_name}}; {{client}} pays {{fee}}.';
+    assert.deepEqual(extractTemplatePlaceholders(body), ['client', 'counterparty_name', 'fee']);
+    assert.equal(
+      renderContractTemplate(body, { client: 'A Ltd', counterparty_name: 'B Ltd', fee: 'NGN 5' }),
+      'Between A Ltd and B Ltd; A Ltd pays NGN 5.',
+    );
+  });
+
+  it('lists every missing or blank value', () => {
+    assert.throws(
+      () => renderContractTemplate('{{a}} {{b}} {{c}}', { a: 'x', b: '  ' }),
+      /MISSING_TEMPLATE_VALUES: b, c/,
     );
   });
 });

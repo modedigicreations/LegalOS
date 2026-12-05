@@ -7,6 +7,7 @@
 // Playwright can launch. Screenshots go to $E2E_SHOTS (default: a temp dir).
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,7 +61,12 @@ await api.listen(API_PORT, '127.0.0.1');
 
 const web = spawn('npx', ['next', 'start', '-p', String(WEB_PORT), '-H', '127.0.0.1'], {
   cwd: `${REPO}/apps/web`,
-  env: { ...process.env, LEGALOS_API_URL: `http://127.0.0.1:${API_PORT}`, NODE_ENV: 'production' },
+  env: {
+    ...process.env,
+    LEGALOS_API_URL: `http://127.0.0.1:${API_PORT}`,
+    LEGALOS_PUBLIC_URL: 'https://legalos.example.ng',
+    NODE_ENV: 'production',
+  },
   stdio: ['ignore', 'pipe', 'pipe'],
   detached: true,
 });
@@ -128,6 +134,11 @@ const openDetails = (summary) => page.locator('summary', { hasText: summary }).f
 try {
   // ---------- register ----------
   await page.goto(`${WEB}/`);
+  await page.getByRole('heading', { level: 1, name: /Every matter, deadline and document/ }).waitFor();
+  check('landing page renders', true);
+  await shot('00-landing');
+  await noOverflow('landing');
+  await page.getByRole('navigation', { name: 'Account' }).getByRole('link', { name: 'Sign in' }).click();
   await page.waitForURL(/\/login/);
   await shot('01-login');
   await noOverflow('login');
@@ -338,6 +349,24 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await page.getByRole('button', { name: 'Check audit ledger' }).click();
   await page.locator('.notice', { hasText: /Ledger/ }).waitFor();
   check('audit ledger verifies', (await page.locator('.notice-ok', { hasText: 'Ledger intact' }).count()) === 1);
+
+  // ---------- custom domain: other hostnames redirect to LEGALOS_PUBLIC_URL ----------
+  const viaOldHost = await new Promise((resolve, reject) => {
+    const r = http.request(
+      { host: '127.0.0.1', port: WEB_PORT, path: '/login?mode=portal', headers: { host: 'legalosweb-production.up.railway.app' } },
+      (res) => {
+        res.resume();
+        resolve({ status: res.statusCode, location: res.headers.location });
+      },
+    );
+    r.on('error', reject);
+    r.end();
+  });
+  check(
+    'old hostname redirects to the custom domain',
+    viaOldHost.status === 308 && viaOldHost.location === 'https://legalos.example.ng/login?mode=portal',
+    `${viaOldHost.status} ${viaOldHost.location}`,
+  );
 
   // ---------- proxy hardening ----------
   const blocked = await page.evaluate(async () => (await fetch('/api/backend/auth/refresh', { method: 'POST', body: '{}' })).status);

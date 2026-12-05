@@ -19,6 +19,13 @@ export async function createLegalOsApp(): Promise<NestExpressApplication> {
     logger: ['error', 'warn', 'log'],
   });
 
+  // Behind the web app's server-side proxy every request arrives from the web
+  // server. Set TRUST_PROXY (e.g. "loopback" or a subnet) so the client IP the
+  // proxy forwards in X-Forwarded-For is used for per-IP rate limits.
+  if (process.env.TRUST_PROXY) {
+    app.set('trust proxy', process.env.TRUST_PROXY);
+  }
+
   app.useBodyParser('json', { limit: '30mb' });
   app.use(
     helmet({

@@ -493,6 +493,25 @@ export class AuthService {
     };
   }
 
+  /**
+   * Signs a session out: revokes the presented refresh token's whole family so
+   * neither it nor any token rotated from it can mint access tokens again.
+   * Unknown tokens are ignored so the call never reveals whether one existed.
+   */
+  async revokeRefreshTokenFamily(rawBody: unknown) {
+    const parsed = RefreshTokenSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException(parsed.error.flatten());
+    }
+    await this.db.pool.query(
+      `UPDATE refresh_tokens SET revoked_at = now()
+        WHERE revoked_at IS NULL
+          AND family_id = (SELECT family_id FROM refresh_tokens WHERE token_hash = $1)`,
+      [sha256Hex(parsed.data.refreshToken)],
+    );
+    return { signedOut: true };
+  }
+
   async rotateRefreshToken(rawBody: unknown) {
     const parsed = RefreshTokenSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -947,6 +966,12 @@ export class AuthController {
   @Post('refresh')
   refresh(@Body() body: unknown) {
     return this.auth.rotateRefreshToken(body);
+  }
+
+  @Public()
+  @Post('logout')
+  logout(@Body() body: unknown) {
+    return this.auth.revokeRefreshTokenFamily(body);
   }
 
   @Post('mfa/step-up')

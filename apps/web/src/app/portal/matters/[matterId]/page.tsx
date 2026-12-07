@@ -8,6 +8,7 @@ import type { Row } from '@/lib/client/types';
 import { PortalFeeNotes } from '@/components/feenotes/PortalFeeNotes';
 import { PortalCompletion } from '@/components/property/PortalCompletion';
 import { PortalCac } from '@/components/cac/PortalCac';
+import { PortalUpdates } from '@/components/updates/PortalUpdates';
 import {
   ALLOWED_UPLOAD_TYPES,
   ActionStatus,
@@ -269,6 +270,7 @@ export default function PortalMatter() {
         <StatusBadge status={data.matter.status} />
       </div>
 
+      <PortalUpdates matterId={matterId} />
       {data.courtDates?.length ? <CourtDates dates={data.courtDates} /> : null}
       <PortalCompletion matterId={matterId} />
       <PortalCac matterId={matterId} />

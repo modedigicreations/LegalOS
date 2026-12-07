@@ -65,6 +65,7 @@ import {
   notePosition,
   type FeeNoteRow,
 } from './fee-notes.ledger.js';
+import { queueAutomaticUpdate } from '../client-updates/client-updates.module.js';
 
 /**
  * Fee notes: numbered bills built from a matter's unbilled fee entries, with
@@ -691,6 +692,13 @@ export class FeeNotesService {
            VALUES ($1,$2,'FEE_NOTE_ISSUED',$3,'Your legal team','SELECTED_PARTY_ROLES',ARRAY['CLIENT'])`,
           [actor.tenantId, matterId, `Fee note ${number} for ${formatMinor(totals.totalMinor, matter.currency)} issued.`],
         );
+        await queueAutomaticUpdate(client, {
+          tenantId: actor.tenantId,
+          matterId,
+          kind: 'FEE_NOTE_ISSUED',
+          body: `Fee note ${number} for ${formatMinor(totals.totalMinor, matter.currency)} has been issued. You can view it, and the account to pay into, in your portal.`,
+          audienceRoles: ['CLIENT'],
+        });
       }
       return { id: noteId, number, ...totals };
     });
@@ -882,6 +890,13 @@ export class FeeNotesService {
             `Payment of ${formatMinor(input.amountMinor, note.currency)} received for fee note ${note.number}.`,
           ],
         );
+        await queueAutomaticUpdate(client, {
+          tenantId: actor.tenantId,
+          matterId,
+          kind: 'FEE_NOTE_PAYMENT_RECEIVED',
+          body: `Payment of ${formatMinor(input.amountMinor, note.currency)} received for fee note ${note.number}. Thank you.`,
+          audienceRoles: ['CLIENT'],
+        });
       }
       return r;
     });

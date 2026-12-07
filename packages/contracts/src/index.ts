@@ -895,3 +895,4 @@ export * from './fee-notes.js';
 export * from './evidence.js';
 export * from './property.js';
 export * from './cac.js';
+export * from './client-updates.js';

@@ -700,6 +700,31 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await page.locator('.notice-ok', { hasText: 'Sharing updated' }).waitFor({ timeout: 10000 }).catch(() => {});
   check('document shared to portal', (await page.locator('.notice-ok', { hasText: 'Sharing updated' }).count()) === 1);
 
+  // ---------- client updates (portal + WhatsApp) ----------
+  {
+    await page.goto(`${matterUrl}?tab=updates`);
+    await page.locator('[data-testid="whatsapp-contacts"]').waitFor();
+    check('updates tab says when WhatsApp is not set up', (await page.locator('.notice-warn', { hasText: 'WhatsApp is not set up' }).count()) === 1);
+    const agree = page.locator('details', { has: page.locator(':scope > summary', { hasText: 'Record that Chinedu Eze agreed to WhatsApp' }) });
+    await agree.locator('summary').click();
+    await agree.getByLabel('WhatsApp number').fill('0803 123 4567');
+    await agree.getByLabel('How they agreed').fill('Signed our engagement letter');
+    await agree.getByRole('button', { name: 'Record agreement' }).click();
+    await page.locator('.flash', { hasText: 'Chinedu Eze will get updates on WhatsApp' }).waitFor();
+    check('agreement recorded with the number normalised', /\+2348031234567/.test(await page.locator('[data-testid="whatsapp-contacts"]').innerText()));
+    const compose = page.locator('[data-testid="updates-compose"]');
+    await compose.getByLabel('Buyer').check();
+    await compose.getByLabel('Update', { exact: true }).fill('The deed of assignment has been signed by both sides. Next we stamp it at LIRS.');
+    await shot('12a-client-update');
+    await noOverflow('client update form');
+    await compose.getByRole('button', { name: 'Send update' }).click();
+    const sent = await page.locator('.flash', { hasText: 'Update posted to the portal' }).innerText({ timeout: 10000 }).catch(() => '');
+    check('update posted and queued for WhatsApp', /Going to 1 person on WhatsApp/.test(sent), sent);
+    check('history shows the update', /stamp it at LIRS/.test(await page.locator('[data-testid="updates-history"]').innerText()));
+    await shot('12b-client-updates');
+    await noOverflow('client updates tab');
+  }
+
   // ---------- registers ----------
   for (const [p, name] of [
     ['/workspace', '13-dashboard'],
@@ -793,6 +818,11 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await page.locator('[data-testid="portal-completion"]').waitFor({ timeout: 10000 }).catch(() => {});
     check('portal shows completion progress', /Deed signed by both sides/.test(await page.locator('[data-testid="portal-completion"]').innerText().catch(() => '')));
     check('buyer party does not see the client\'s fee notes', (await page.locator('[data-testid="portal-fee-notes"]').count()) === 0);
+    const upd = page.locator('[data-testid="portal-updates"]');
+    check('portal shows the update from the lawyer', /stamp it at LIRS/.test(await upd.innerText().catch(() => '')));
+    await upd.getByRole('button', { name: 'Turn off WhatsApp updates' }).click();
+    await page.locator('.flash', { hasText: 'WhatsApp updates turned off' }).waitFor();
+    check('client can turn WhatsApp off themselves', (await upd.getByRole('button', { name: 'Get updates on WhatsApp' }).count()) === 1);
   }
   await shot('20-portal-matter');
   await noOverflow('portal matter');

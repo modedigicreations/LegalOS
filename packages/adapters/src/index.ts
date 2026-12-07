@@ -599,6 +599,8 @@ export interface OutboundNotification {
   body: string;
   /** Stable per message; providers that support it use it to drop duplicates. */
   idempotencyKey: string;
+  /** Values for an approved WhatsApp template's placeholders, where the channel uses templates. */
+  templateData?: Record<string, string>;
 }
 
 export interface NotificationTransport {
@@ -672,6 +674,46 @@ export class TermiiNotificationTransport implements NotificationTransport {
         sms: message.body.slice(0, 900),
         type: 'plain',
         channel: this.opts.channel,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      throw new Error(`TERMII_HTTP_${res.status}`);
+    }
+    const json = (await res.json()) as { message_id?: string; code?: string; message?: string };
+    if (!json.message_id) {
+      throw new Error(`TERMII_REJECTED: ${String(json.message ?? json.code ?? 'no message_id')}`);
+    }
+    return { providerMessageId: String(json.message_id) };
+  }
+}
+
+/**
+ * WhatsApp through an approved Termii template. WhatsApp only lets a business
+ * start a conversation with an approved template, so client updates use this
+ * when TERMII_WHATSAPP_TEMPLATE_ID and TERMII_WHATSAPP_DEVICE_ID are set.
+ * The template's placeholders are filled from templateData (firm, reference,
+ * message, link); without it the whole body goes in "message".
+ */
+export class TermiiWhatsappTemplateTransport implements NotificationTransport {
+  readonly name = 'termii-whatsapp-template';
+
+  constructor(
+    private readonly opts: { apiKey: string; deviceId: string; templateId: string; baseUrl?: string; fetchImpl?: FetchLike },
+  ) {}
+
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    const fetchImpl = this.opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const data = message.templateData ?? { message: message.body.slice(0, 900) };
+    const res = await fetchImpl(`${this.opts.baseUrl ?? 'https://api.ng.termii.com'}/api/send/template`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: this.opts.apiKey,
+        phone_number: message.to.replace(/^\+/, ''),
+        device_id: this.opts.deviceId,
+        template_id: this.opts.templateId,
+        data,
       }),
       signal: AbortSignal.timeout(15_000),
     });
@@ -824,7 +866,8 @@ export class PluggableNotificationDispatcher {
 
   /**
    * Builds transports from env: TERMII_API_KEY / TERMII_SENDER_ID for SMS and
-   * WhatsApp; RESEND_API_KEY / EMAIL_FROM (EMAIL_REPLY_TO optional) for email,
+   * WhatsApp (or an approved template with TERMII_WHATSAPP_TEMPLATE_ID and
+   * TERMII_WHATSAPP_DEVICE_ID); RESEND_API_KEY / EMAIL_FROM (EMAIL_REPLY_TO optional) for email,
    * or NOTIFY_EMAIL_WEBHOOK_URL / _SECRET when Resend isn't set.
    */
   static fromEnv(env: Record<string, string | undefined>): PluggableNotificationDispatcher {
@@ -842,6 +885,14 @@ export class PluggableNotificationDispatcher {
         senderId: env.TERMII_WHATSAPP_SENDER_ID ?? env.TERMII_SENDER_ID,
         channel: 'whatsapp',
         baseUrl: base,
+      });
+    }
+    if (env.TERMII_API_KEY && env.TERMII_WHATSAPP_TEMPLATE_ID?.trim() && env.TERMII_WHATSAPP_DEVICE_ID?.trim()) {
+      t.WHATSAPP = new TermiiWhatsappTemplateTransport({
+        apiKey: env.TERMII_API_KEY,
+        deviceId: env.TERMII_WHATSAPP_DEVICE_ID.trim(),
+        templateId: env.TERMII_WHATSAPP_TEMPLATE_ID.trim(),
+        baseUrl: env.TERMII_BASE_URL,
       });
     }
     if (env.RESEND_API_KEY?.trim() && env.EMAIL_FROM?.trim()) {

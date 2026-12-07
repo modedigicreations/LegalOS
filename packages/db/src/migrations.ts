@@ -1005,6 +1005,10 @@ REVOKE DELETE ON property_completions FROM legalos_app;
 REVOKE DELETE ON cac_entities FROM legalos_app;
 REVOKE DELETE ON cac_people FROM legalos_app;
 REVOKE DELETE ON cac_filings FROM legalos_app;
+-- Client updates: what was sent stays as sent
+REVOKE UPDATE, DELETE ON client_updates FROM legalos_app;
+REVOKE DELETE ON client_update_deliveries FROM legalos_app;
+REVOKE DELETE ON whatsapp_contacts FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -2301,6 +2305,191 @@ CREATE POLICY cac_filings_portal ON cac_filings
              WHERE e.id = cac_filings.entity_id AND e.share_with_client
                AND can_portal_view_item(e.matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT']::text[]))
   );
+`;
+
+/**
+ * Client updates: a feed of short messages to the people on a matter, kept in
+ * their portal and sent by WhatsApp to those who have agreed to it.
+ */
+export const LEGALOS_CLIENT_UPDATES_SQL = `
+ALTER TABLE matters ADD COLUMN IF NOT EXISTS whatsapp_auto_updates boolean NOT NULL DEFAULT false;
+
+-- One row per person on a matter: their number and whether they agreed.
+CREATE TABLE IF NOT EXISTS whatsapp_contacts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  party_id uuid NOT NULL UNIQUE REFERENCES matter_parties(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id),
+  phone_e164 text CHECK (phone_e164 IS NULL OR phone_e164 ~ '^\\+[1-9][0-9]{7,14}$'),
+  opted_in boolean NOT NULL DEFAULT false,
+  consent_source text CHECK (consent_source IN ('STAFF_RECORDED', 'PORTAL')),
+  consent_note text,
+  consent_at timestamptz,
+  client_opted_out_at timestamptz,
+  updated_by_user_id uuid NOT NULL REFERENCES users(id),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (NOT opted_in OR (phone_e164 IS NOT NULL AND consent_source IS NOT NULL AND consent_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS whatsapp_contacts_matter_idx ON whatsapp_contacts (matter_id);
+
+-- A client who switched WhatsApp off in the portal is the only one who can switch it back on.
+CREATE OR REPLACE FUNCTION whatsapp_contacts_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF TG_OP = 'UPDATE' AND (NEW.tenant_id, NEW.matter_id, NEW.party_id, NEW.user_id)
+       IS DISTINCT FROM (OLD.tenant_id, OLD.matter_id, OLD.party_id, OLD.user_id) THEN
+    RAISE EXCEPTION 'WHATSAPP_CONTACT_FIXED: the person cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF app_mode() = 'PORTAL' THEN
+    IF NEW.user_id <> app_user_id() THEN
+      RAISE EXCEPTION 'WHATSAPP_CONTACT_FIXED: not your contact' USING ERRCODE = 'check_violation';
+    END IF;
+  ELSIF TG_OP = 'UPDATE' AND OLD.client_opted_out_at IS NOT NULL AND NEW.opted_in THEN
+    RAISE EXCEPTION 'WHATSAPP_CLIENT_OPTED_OUT: the client turned WhatsApp off in their portal' USING ERRCODE = 'check_violation';
+  ELSIF TG_OP = 'UPDATE' AND NEW.client_opted_out_at IS DISTINCT FROM OLD.client_opted_out_at THEN
+    RAISE EXCEPTION 'WHATSAPP_CONTACT_FIXED: only the client records their own opt-out' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$fn$;
+DROP TRIGGER IF EXISTS whatsapp_contacts_guard_trg ON whatsapp_contacts;
+CREATE TRIGGER whatsapp_contacts_guard_trg BEFORE INSERT OR UPDATE ON whatsapp_contacts
+  FOR EACH ROW EXECUTE FUNCTION whatsapp_contacts_guard();
+
+CREATE TABLE IF NOT EXISTS client_updates (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  kind text NOT NULL CHECK (kind IN ('MANUAL','COURT_DATE_SET','COURT_DATE_VACATED','COURT_OUTCOME',
+                                     'FEE_NOTE_ISSUED','FEE_NOTE_PAYMENT_RECEIVED','COMPLETION_STEP','CAC_FILED')),
+  body text NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+  audience_roles text[] NOT NULL CHECK (cardinality(audience_roles) > 0),
+  created_by_user_id uuid REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS client_updates_matter_idx ON client_updates (matter_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS client_update_deliveries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  update_id uuid NOT NULL REFERENCES client_updates(id) ON DELETE CASCADE,
+  contact_id uuid NOT NULL REFERENCES whatsapp_contacts(id) ON DELETE CASCADE,
+  phone_e164 text NOT NULL,
+  message_text text NOT NULL,
+  template_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SENDING','SENT','FAILED','NOT_CONFIGURED','CANCELLED')),
+  attempts integer NOT NULL DEFAULT 0,
+  scheduled_for timestamptz NOT NULL DEFAULT now(),
+  locked_until timestamptz,
+  provider_message_id text,
+  last_error text,
+  sent_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (update_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS client_update_deliveries_due_idx ON client_update_deliveries (status, scheduled_for);
+
+ALTER TABLE whatsapp_contacts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE whatsapp_contacts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS whatsapp_contacts_workspace ON whatsapp_contacts;
+CREATE POLICY whatsapp_contacts_workspace ON whatsapp_contacts
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS whatsapp_contacts_portal ON whatsapp_contacts;
+CREATE POLICY whatsapp_contacts_portal ON whatsapp_contacts
+  FOR ALL USING (app_mode() = 'PORTAL' AND user_id = app_user_id() AND can_portal_access_matter(matter_id))
+  WITH CHECK (
+    app_mode() = 'PORTAL' AND user_id = app_user_id() AND can_portal_access_matter(matter_id)
+    AND EXISTS (SELECT 1 FROM matter_parties mp
+                 WHERE mp.id = whatsapp_contacts.party_id AND mp.matter_id = whatsapp_contacts.matter_id
+                   AND mp.user_id = app_user_id() AND mp.tenant_id = whatsapp_contacts.tenant_id)
+  );
+
+ALTER TABLE client_updates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE client_updates FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS client_updates_workspace ON client_updates;
+CREATE POLICY client_updates_workspace ON client_updates
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS client_updates_portal ON client_updates;
+CREATE POLICY client_updates_portal ON client_updates
+  FOR SELECT USING (can_portal_view_item(client_updates.matter_id, 'SELECTED_PARTY_ROLES', client_updates.audience_roles));
+
+ALTER TABLE client_update_deliveries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE client_update_deliveries FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS client_update_deliveries_workspace ON client_update_deliveries;
+CREATE POLICY client_update_deliveries_workspace ON client_update_deliveries
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+-- Sender: claims due WhatsApp messages; drops any whose person has since opted out,
+-- changed number, or lost their place on the matter.
+CREATE OR REPLACE FUNCTION legalos_claim_client_update_deliveries(p_now timestamptz, p_limit integer, p_lease_seconds integer)
+RETURNS SETOF client_update_deliveries
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  UPDATE client_update_deliveries d
+     SET status = 'CANCELLED', last_error = 'NO_LONGER_OPTED_IN'
+   WHERE d.status = 'PENDING'
+     AND d.scheduled_for <= p_now
+     AND NOT EXISTS (
+       SELECT 1 FROM whatsapp_contacts c
+        JOIN matter_parties mp ON mp.id = c.party_id
+        JOIN client_updates u ON u.id = d.update_id
+        WHERE c.id = d.contact_id AND c.opted_in AND c.phone_e164 = d.phone_e164
+          AND mp.party_role = ANY(u.audience_roles)
+     );
+
+  RETURN QUERY
+  UPDATE client_update_deliveries d
+     SET status = 'SENDING',
+         attempts = d.attempts + 1,
+         locked_until = p_now + make_interval(secs => p_lease_seconds)
+   WHERE d.id IN (
+     SELECT c.id FROM client_update_deliveries c
+      WHERE (c.status = 'PENDING' AND c.scheduled_for <= p_now)
+         OR (c.status = 'SENDING' AND c.locked_until < p_now)
+      ORDER BY c.scheduled_for
+      LIMIT p_limit
+      FOR UPDATE SKIP LOCKED
+   )
+  RETURNING d.*;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION legalos_complete_client_update_delivery(
+  p_id uuid, p_outcome text, p_provider_message_id text, p_error text, p_max_attempts integer, p_retry_at timestamptz
+)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_status text;
+BEGIN
+  UPDATE client_update_deliveries d
+     SET status = CASE
+                    WHEN p_outcome = 'SENT' THEN 'SENT'
+                    WHEN p_outcome = 'NOT_CONFIGURED' THEN 'NOT_CONFIGURED'
+                    WHEN d.attempts >= p_max_attempts THEN 'FAILED'
+                    ELSE 'PENDING'
+                  END,
+         sent_at = CASE WHEN p_outcome = 'SENT' THEN now() ELSE d.sent_at END,
+         provider_message_id = COALESCE(p_provider_message_id, d.provider_message_id),
+         last_error = CASE WHEN p_outcome = 'SENT' THEN NULL ELSE left(p_error, 500) END,
+         scheduled_for = CASE WHEN p_outcome = 'FAILED' THEN p_retry_at ELSE d.scheduled_for END,
+         locked_until = NULL
+   WHERE d.id = p_id AND d.status = 'SENDING'
+  RETURNING d.status INTO v_status;
+  RETURN v_status;
+END;
+$$;
 `;
 
 export const LEGALOS_EVIDENCE_SQL = `

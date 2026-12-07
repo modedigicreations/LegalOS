@@ -52,9 +52,11 @@ import {
 import {
   assertEligibleResponsible,
   cancelPendingReminders,
+  formatLagosDate,
   scheduleObligationReminders,
 } from '../obligations/reminder-schedule.js';
 import { lagosToday } from '../court/court.module.js';
+import { queueAutomaticUpdate } from '../client-updates/client-updates.module.js';
 
 /**
  * CAC secretarial. Each company, business name or incorporated trustees sits
@@ -764,6 +766,15 @@ export class CacService {
           [input.filedOn, input.cacReference ?? null, input.note ?? null, input.evidenceDocumentVersionId ?? null, filingId],
         );
         await this.closeObligation(client, actor, f.obligation_id, 'FULFILLED', `Filed with CAC${input.cacReference ? ` (${input.cacReference})` : ''}`);
+        if (f.status === 'DUE' && e.share_with_client) {
+          await queueAutomaticUpdate(client, {
+            tenantId: actor.tenantId,
+            matterId,
+            kind: 'CAC_FILED',
+            body: `${f.title} for ${e.name} was filed with the Corporate Affairs Commission on ${formatLagosDate(new Date(`${input.filedOn}T12:00:00+01:00`))}.`,
+            audienceRoles: ['CLIENT'],
+          });
+        }
         if (f.status === 'DUE' && e.status === 'ACTIVE') {
           if (f.filing_type === 'ANNUAL_RETURN' && f.period_year) {
             const next = await this.addFiling(client, actor, m, e, this.annualReturn(e, f.period_year + 1));

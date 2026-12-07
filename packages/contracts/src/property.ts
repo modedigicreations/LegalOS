@@ -85,9 +85,18 @@ export const RecordCompletionStepSchema = z
   });
 export type RecordCompletionStepInput = z.infer<typeof RecordCompletionStepSchema>;
 
+/** Portal parties who see the progress by default: the firm's client and, on a purchase, the buyer. */
+export const DEFAULT_COMPLETION_ROLES = ['CLIENT', 'BUYER'] as const;
+export const COMPLETION_ROLE_CHOICES = ['CLIENT', 'BUYER', 'SELLER'] as const;
+
 export const CompletionSettingsSchema = z.object({
   shareWithClient: z.boolean(),
   targetCompletionDate: isoDate.nullable().optional(),
+  visibleToPartyRoles: z
+    .array(z.enum(COMPLETION_ROLE_CHOICES))
+    .min(1, 'Choose who can see it')
+    .transform((r) => [...new Set(r)])
+    .default([...DEFAULT_COMPLETION_ROLES]),
 });
 
 /** The first step that is neither done nor marked not needed. */

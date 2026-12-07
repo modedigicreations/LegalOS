@@ -270,6 +270,42 @@ describe('LegalOS property completion tracker', () => {
     await post(`/api/v1/matters/${matterId}/completion/settings`, { shareWithClient: true, targetCompletionDate: tgt });
   });
 
+  it('only the roles the firm chooses see progress; the other side is off by default', async () => {
+    const seller = await post(`/api/v1/matters/${matterId}/parties`, {
+      email: 'seller@example.ng',
+      fullName: 'Vendor Estates Ltd',
+      partyRole: 'SELLER',
+      portalInitialPassword: 'SellerPortalPass!2026',
+    });
+    assert.equal(seller.status, 201, JSON.stringify(seller.body));
+    const sl = await post('/api/v1/auth/login-portal', { email: 'seller@example.ng', password: 'SellerPortalPass!2026' }, {});
+    const sellerAuth = bearer(sl.body.accessToken);
+    assert.equal((await get(`/api/v1/portal/matters/${matterId}/completion`, sellerAuth)).body.shared, false);
+    assert.equal((await post(`/api/v1/matters/${matterId}/completion/settings`, { shareWithClient: true, visibleToPartyRoles: [] })).status, 400);
+    const s = await post(`/api/v1/matters/${matterId}/completion/settings`, { shareWithClient: true, visibleToPartyRoles: ['CLIENT', 'SELLER'] });
+    assert.deepEqual(s.body.visibleToPartyRoles, ['CLIENT', 'SELLER']);
+    assert.equal((await get(`/api/v1/portal/matters/${matterId}/completion`, sellerAuth)).body.shared, true);
+    await post(`/api/v1/matters/${matterId}/completion/settings`, { shareWithClient: true, visibleToPartyRoles: ['CLIENT', 'BUYER'] });
+    assert.equal((await get(`/api/v1/portal/matters/${matterId}/completion`, sellerAuth)).body.shared, false);
+  });
+
+  it('reopening a step recorded out of order still puts its deadline back', async () => {
+    const r = await post('/api/v1/matters', {
+      title: 'Purchase of 9 Bourdillon',
+      referenceCode: 'AP-PR-03',
+      propertyDetails: { propertyAddress: '9 Bourdillon Road, Ikoyi', titleType: 'Deed', agreedPurchasePriceMinor: 1, seedDefaultConveyancingPack: false },
+    });
+    const m3 = r.body.matterId;
+    const st = (code, body) => post(`/api/v1/matters/${m3}/completion/steps/${code}`, body);
+    assert.equal((await st('DEED_STAMPED', { status: 'DONE', doneOn: daysAgo(2) })).status, 200);
+    assert.equal((await st('DEED_EXECUTED', { status: 'DONE', doneOn: daysAgo(5) })).status, 200);
+    assert.equal((await stepRow('DEED_STAMPED', m3)).deadline_obligation_id, null, 'already stamped: no deadline');
+    assert.equal((await st('DEED_STAMPED', { status: 'PENDING' })).status, 200);
+    const row = await stepRow('DEED_STAMPED', m3);
+    assert.notEqual(row.deadline_obligation_id, null);
+    assert.equal((await obligation(row.deadline_obligation_id)).due, plusDays(daysAgo(5), 30));
+  });
+
   it('keeps a trail and never deletes steps', async () => {
     const audit = await adminPool.query(
       `SELECT count(*)::int AS n FROM audit_events WHERE matter_id = $1 AND action = 'PROPERTY_STEP_RECORDED'`,

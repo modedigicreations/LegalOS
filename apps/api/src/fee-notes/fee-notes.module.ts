@@ -783,6 +783,7 @@ export class FeeNotesService {
         ]);
         if (!ev.rowCount) throw new BadRequestException('Evidence must be a document in this Matter Vault.');
       }
+      await this.assertNoPendingClash(client, note, input.amountMinor, input.method);
       const r = await applyFeeNotePayment(client, note, {
         method: input.method,
         amountMinor: input.amountMinor,
@@ -805,6 +806,28 @@ export class FeeNotesService {
     });
   }
 
+  /**
+   * Cash already promised to this note by client-account transfers waiting for
+   * approval. Recording more than what is left would make those transfers
+   * impossible to approve later.
+   */
+  private async assertNoPendingClash(client: PoolClient, note: FeeNoteRow, amountMinor: number, method: string) {
+    if (method === 'WHT_CREDIT_NOTE') return;
+    const pending = await client.query<{ total: string }>(
+      `SELECT coalesce(sum(amount_minor), 0) AS total FROM client_money_entries
+        WHERE fee_note_id = $1 AND status = 'PENDING_APPROVAL'`,
+      [note.id],
+    );
+    const waiting = Number(pending.rows[0]!.total);
+    if (!waiting) return;
+    const room = notePosition(note).cashOutstandingMinor - waiting;
+    if (amountMinor > room) {
+      throw new ConflictException(
+        `TRANSFER_PENDING: ${formatMinor(waiting, note.currency)} is already waiting for approval as a transfer from the client account for this fee note. Reject that transfer first, or record at most ${formatMinor(Math.max(room, 0), note.currency)}.`,
+      );
+    }
+  }
+
   private async lockNotice(client: PoolClient, noteId: string, noticeId: string) {
     const res = await client.query<NoticeRow>(
       `SELECT ${NOTICE_COLUMNS} FROM fee_note_payment_notices x WHERE x.id = $1 AND x.fee_note_id = $2 FOR UPDATE`,
@@ -825,6 +848,7 @@ export class FeeNotesService {
       const note = await lockFeeNote(client, matterId, noteId);
       const notice = await this.lockNotice(client, noteId, noticeId);
       if (input.receivedOn < note.issue_date) throw new BadRequestException('receivedOn: before the fee note was issued.');
+      await this.assertNoPendingClash(client, note, input.amountMinor, 'BANK_TRANSFER');
       const r = await applyFeeNotePayment(client, note, {
         method: 'BANK_TRANSFER',
         amountMinor: input.amountMinor,
@@ -1197,8 +1221,20 @@ export class FeeNotesService {
         return { status: 'PENDING' as const };
       }
       if (tx.currency !== attempt.currency) {
+        // Record it for the firm to sort out with Paystack; retrying will not change the currency.
         this.logger.error(`Paystack ${reference}: currency ${tx.currency} does not match ${attempt.currency}`);
-        throw new ConflictException('The payment currency does not match the fee note.');
+        await client.query(`UPDATE fee_note_paystack_attempts SET status = 'FAILED', completed_at = now() WHERE id = $1`, [attempt.id]);
+        await this.audit.appendEvent(client, {
+          tenantId,
+          matterId: attempt.matter_id,
+          actorUserId: null,
+          actorMode: 'SYSTEM',
+          action: 'FEE_NOTE_ONLINE_PAYMENT_CURRENCY_MISMATCH',
+          entityType: 'fee_note',
+          entityId: attempt.fee_note_id,
+          payload: { reference, paidCurrency: tx.currency, paidMinor: Number(tx.amount), expectedCurrency: attempt.currency },
+        });
+        return { status: 'CURRENCY_MISMATCH' as const };
       }
       const paid = Number(tx.amount);
       const note = await lockFeeNote(client, attempt.matter_id, attempt.fee_note_id);
@@ -1208,7 +1244,7 @@ export class FeeNotesService {
         await applyFeeNotePayment(client, note, {
           method: 'PAYSTACK',
           amountMinor: applied,
-          receivedOn: (tx.paid_at ?? new Date().toISOString()).slice(0, 10) > lagosToday() ? lagosToday() : (tx.paid_at ?? new Date().toISOString()).slice(0, 10),
+          receivedOn: tx.paid_at ? lagosToday(new Date(Math.min(Date.parse(tx.paid_at) || Date.now(), Date.now()))) : lagosToday(),
           reference,
           recordedByUserId: null,
           paystackReference: reference,

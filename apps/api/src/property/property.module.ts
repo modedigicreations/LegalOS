@@ -19,6 +19,7 @@ import {
   COMPLETION_STEPS,
   CompletionSettingsSchema,
   CompletionStepCodeSchema,
+  DEFAULT_COMPLETION_ROLES,
   RecordCompletionStepSchema,
   addDaysIso,
   completionProgress,
@@ -131,14 +132,15 @@ export class PropertyCompletionService {
   }
 
   private async settings(client: PoolClient, matterId: string) {
-    const r = await client.query<{ share_with_client: boolean; target_completion_date: string | null }>(
-      `SELECT share_with_client, to_char(target_completion_date, 'YYYY-MM-DD') AS target_completion_date
+    const r = await client.query<{ share_with_client: boolean; target_completion_date: string | null; visible_to_party_roles: string[] }>(
+      `SELECT share_with_client, to_char(target_completion_date, 'YYYY-MM-DD') AS target_completion_date, visible_to_party_roles
          FROM property_completions WHERE matter_id = $1`,
       [matterId],
     );
     return {
       shareWithClient: r.rows[0]?.share_with_client ?? true,
       targetCompletionDate: r.rows[0]?.target_completion_date ?? null,
+      visibleToPartyRoles: r.rows[0]?.visible_to_party_roles ?? [...DEFAULT_COMPLETION_ROLES],
     };
   }
 
@@ -324,7 +326,7 @@ export class PropertyCompletionService {
       if (own && input.status !== 'PENDING') {
         await this.closeObligation(client, actor, own, input.status === 'DONE' ? 'FULFILLED' : 'CANCELLED', `Recorded on the completion tracker`);
       }
-      if (own && input.status === 'PENDING' && before.rows[0]?.status !== 'PENDING') {
+      if (input.status === 'PENDING' && before.rows[0] && before.rows[0].status !== 'PENDING') {
         // Re-opened: put its deadline back if the step before it is still done.
         const rule = ruleFor(code);
         const trigger = rule
@@ -334,7 +336,9 @@ export class PropertyCompletionService {
               [matterId, rule.after],
             )
           : null;
-        await client.query('UPDATE property_completion_steps SET deadline_obligation_id = NULL WHERE matter_id = $1 AND step_code = $2', [matterId, code]);
+        if (own) {
+          await client.query('UPDATE property_completion_steps SET deadline_obligation_id = NULL WHERE matter_id = $1 AND step_code = $2', [matterId, code]);
+        }
         if (rule && trigger?.rows[0]) await this.setDeadline(client, actor, m, code, trigger.rows[0].done_on);
       }
 
@@ -376,11 +380,12 @@ export class PropertyCompletionService {
     return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
       await this.matter(client, matterId);
       await client.query(
-        `INSERT INTO property_completions (matter_id, tenant_id, share_with_client, target_completion_date, updated_by_user_id)
-         VALUES ($1,$2,$3,$4,$5)
+        `INSERT INTO property_completions (matter_id, tenant_id, share_with_client, target_completion_date, visible_to_party_roles, updated_by_user_id)
+         VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (matter_id) DO UPDATE SET share_with_client = EXCLUDED.share_with_client,
-           target_completion_date = EXCLUDED.target_completion_date, updated_by_user_id = EXCLUDED.updated_by_user_id, updated_at = now()`,
-        [matterId, actor.tenantId, input.shareWithClient, input.targetCompletionDate ?? null, actor.sub],
+           target_completion_date = EXCLUDED.target_completion_date, visible_to_party_roles = EXCLUDED.visible_to_party_roles,
+           updated_by_user_id = EXCLUDED.updated_by_user_id, updated_at = now()`,
+        [matterId, actor.tenantId, input.shareWithClient, input.targetCompletionDate ?? null, input.visibleToPartyRoles, actor.sub],
       );
       await this.audit.appendEvent(client, {
         tenantId: actor.tenantId,
@@ -390,7 +395,7 @@ export class PropertyCompletionService {
         action: 'PROPERTY_TRACKER_SETTINGS',
         entityType: 'property_completion',
         entityId: matterId,
-        payload: { shareWithClient: input.shareWithClient, targetCompletionDate: input.targetCompletionDate ?? null },
+        payload: { shareWithClient: input.shareWithClient, targetCompletionDate: input.targetCompletionDate ?? null, roles: input.visibleToPartyRoles },
       });
       return this.settings(client, matterId);
     });

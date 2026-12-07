@@ -458,6 +458,22 @@ describe('LegalOS fee notes', () => {
 
     for (let i = 0; i < 3; i++) assert.equal((await notice({ amountMinor: 1_000 * N, paidOn: today, payerName: 'Zenith' })).status, 201);
     assert.equal((await notice({ amountMinor: 1_000 * N, paidOn: today, payerName: 'Zenith' })).status, 409, 'no flood of unchecked notices');
+
+    // Cash already promised by a client-account transfer cannot be recorded twice.
+    const t = await post(
+      `/api/v1/matters/${matterId}/client-money/payouts`,
+      { entryType: 'TRANSFER_TO_OFFICE', bankAccountId: accountId, entryDate: today, counterparty: 'Office account', purpose: 'Fee note balance', feeNoteId: id, amountMinor: 95_000 * N },
+      paralegalAuth,
+    );
+    assert.equal(t.status, 201, JSON.stringify(t.body));
+    const pay = (amountMinor) => post(notes(`/${id}/payments`), { method: 'BANK_TRANSFER', amountMinor, receivedOn: today, reference: 'Direct transfer' });
+    const clash = await pay(10_000 * N);
+    assert.equal(clash.status, 409, JSON.stringify(clash.body));
+    assert.match(clash.body.message, /TRANSFER_PENDING/);
+    const pending = (await get(portal(''), clientAuth)).body.notices.find((x) => x.status === 'PENDING');
+    assert.equal((await confirm(pending.id, { amountMinor: 1_000 * N, receivedOn: today, reference: 'GTB statement line 42' })).status, 409, 'confirming a notice too');
+    assert.equal((await post(`/api/v1/matters/${matterId}/client-money/entries/${t.body.id}/reject`, { note: 'Client paid directly instead' }, partnerAuth)).status, 201);
+    assert.equal((await pay(10_000 * N)).status, 201, 'fine once the transfer is rejected');
   });
 
   it('keeps firms apart', async () => {

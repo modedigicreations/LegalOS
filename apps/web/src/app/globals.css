@@ -1179,3 +1179,30 @@ dialog.dialog::backdrop {
   text-decoration: underline;
   cursor: pointer;
 }
+
+/* Court diary */
+.next-date {
+  margin-block: 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--accent);
+  border-inline-start-width: 4px;
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+}
+.next-date .title {
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.next-date-due {
+  border-color: var(--warn-text);
+  background: var(--warn-bg);
+}
+.card-warn {
+  border-inline-start: 4px solid var(--warn-text);
+}
+.error-text {
+  color: var(--danger-text);
+}
+.court-history .title {
+  overflow-wrap: anywhere;
+}

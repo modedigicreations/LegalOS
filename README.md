@@ -176,6 +176,21 @@ recorded, and a payment is never recorded twice. Anything paid over the amount d
 
 Permissions: `fee:read` to see fee notes; `fee:manage` to issue them, record payments and change settings.
 
+## s.84 certificates and court bundles
+
+Open a matter and choose **Evidence & bundles**. You need `vault:upload` to make changes. Anyone with `vault:read` can view and download.
+
+- **s.84 certificate:** pick the computer-generated documents from the Matter Vault. Enter who signs, what the computer was used for, the period, the devices, how the documents were produced, and whether the computer worked properly. LegalOS drafts the certificate to cover s.84(2)(a) to (d) and s.84(4) of the Evidence Act 2011. It lists each document by its SHA-256 fingerprint.
+  - **Finalise and lock** dates the certificate and fixes the wording. The database refuses later edits.
+  - Print it, have it signed, upload the signed scan, and attach it with **Attach signed copy**.
+  - A certificate can be withdrawn with a reason. It cannot be withdrawn while a draft bundle uses it.
+  - The wording is a starting point: settle it yourself. The Act was amended in 2023, and courts' practice differs.
+- **Court bundle:** start a bundle (title, optional case heading, exhibit prefix such as `C`), then add documents in order. You can move items up and down and remove them while the bundle is a draft. Exhibits are renumbered automatically.
+  - Accepted files: PDF, PNG, JPEG and plain text. Save Word files as PDF first. A bundle can hold up to 300 documents and 80 MB of source files.
+  - **Download draft** gives a PDF watermarked DRAFT on every page.
+  - **Finish bundle** builds the final PDF: cover, index with page ranges, each exhibit stamped "Exhibit C1" with "Page N of M", each s.84 certificate after the first exhibit it covers, and an integrity schedule of SHA-256 fingerprints. The PDF is saved to the Matter Vault as an internal Court process document, and the bundle is locked. To change a finished bundle, start a new one.
+- Every step is written to the audit trail.
+
 ## Password reset
 
 `/forgot-password` emails a single-use link valid for 30 minutes (only its

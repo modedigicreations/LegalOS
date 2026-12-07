@@ -995,6 +995,9 @@ REVOKE DELETE ON fee_note_lines FROM legalos_app;
 REVOKE UPDATE, DELETE ON fee_note_payments FROM legalos_app;
 REVOKE DELETE ON fee_note_paystack_attempts FROM legalos_app;
 REVOKE DELETE ON fee_note_payment_notices FROM legalos_app;
+-- Evidence: certificates are withdrawn and bundles finalised, never deleted
+REVOKE DELETE ON evidence_certificates FROM legalos_app;
+REVOKE DELETE ON court_bundles FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -2104,4 +2107,172 @@ DROP POLICY IF EXISTS client_money_recs_tenant ON client_money_reconciliations;
 CREATE POLICY client_money_recs_tenant ON client_money_reconciliations
   FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
   WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+`;
+
+export const LEGALOS_EVIDENCE_SQL = `
+-- s.84 Evidence Act certificates for computer-generated documents
+CREATE TABLE IF NOT EXISTS evidence_certificates (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  court_case_id uuid REFERENCES court_cases(id),
+  status text NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','FINAL','WITHDRAWN')),
+  inputs jsonb NOT NULL,
+  document_version_ids uuid[] NOT NULL CHECK (cardinality(document_version_ids) BETWEEN 1 AND 50),
+  dated date,
+  final_text text,
+  final_sha256 char(64),
+  finalized_by_user_id uuid REFERENCES users(id),
+  finalized_at timestamptz,
+  signed_copy_version_id uuid REFERENCES document_versions(id),
+  signed_copy_added_at timestamptz,
+  withdrawn_reason text,
+  withdrawn_by_user_id uuid REFERENCES users(id),
+  withdrawn_at timestamptz,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (finalized_at IS NULL OR (final_text IS NOT NULL AND final_sha256 IS NOT NULL AND dated IS NOT NULL)),
+  CHECK (status <> 'FINAL' OR finalized_at IS NOT NULL),
+  CHECK ((status = 'WITHDRAWN') = (withdrawn_at IS NOT NULL)),
+  CHECK (status <> 'WITHDRAWN' OR char_length(coalesce(withdrawn_reason, '')) >= 5),
+  CHECK (signed_copy_version_id IS NULL OR finalized_at IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS evidence_certificates_matter_idx ON evidence_certificates (matter_id, created_at DESC);
+
+-- A final certificate is locked. Afterwards the only changes are attaching the
+-- signed copy once, and withdrawing it with a reason.
+CREATE OR REPLACE FUNCTION evidence_certificates_guard_update() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF OLD.status = 'WITHDRAWN' THEN
+    RAISE EXCEPTION 'CERTIFICATE_FINAL: a withdrawn certificate cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF (NEW.tenant_id, NEW.matter_id, NEW.created_by_user_id, NEW.created_at)
+     IS DISTINCT FROM (OLD.tenant_id, OLD.matter_id, OLD.created_by_user_id, OLD.created_at) THEN
+    RAISE EXCEPTION 'CERTIFICATE_FINAL: ownership cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF OLD.status = 'FINAL' THEN
+    IF (NEW.inputs, NEW.document_version_ids, NEW.court_case_id, NEW.dated, NEW.final_text, NEW.final_sha256,
+        NEW.finalized_by_user_id, NEW.finalized_at)
+       IS DISTINCT FROM
+       (OLD.inputs, OLD.document_version_ids, OLD.court_case_id, OLD.dated, OLD.final_text, OLD.final_sha256,
+        OLD.finalized_by_user_id, OLD.finalized_at)
+       OR (OLD.signed_copy_version_id IS NOT NULL AND NEW.signed_copy_version_id IS DISTINCT FROM OLD.signed_copy_version_id)
+       OR NEW.status NOT IN ('FINAL','WITHDRAWN') THEN
+      RAISE EXCEPTION 'CERTIFICATE_FINAL: a final certificate is locked; withdraw it and prepare a new one'
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS evidence_certificates_guard_update_trg ON evidence_certificates;
+CREATE TRIGGER evidence_certificates_guard_update_trg BEFORE UPDATE ON evidence_certificates
+  FOR EACH ROW EXECUTE FUNCTION evidence_certificates_guard_update();
+
+-- Court bundles: an ordered, paginated set of exhibits built from the Matter Vault
+CREATE TABLE IF NOT EXISTS court_bundles (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  court_case_id uuid REFERENCES court_cases(id),
+  title text NOT NULL CHECK (char_length(title) BETWEEN 3 AND 200),
+  court_name text,
+  suit_number text,
+  parties text,
+  filed_by text,
+  exhibit_prefix text NOT NULL DEFAULT '' CHECK (exhibit_prefix ~ '^[A-Z]{0,4}$'),
+  status text NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','FINAL')),
+  output_version_id uuid REFERENCES document_versions(id),
+  output_sha256 char(64),
+  total_pages integer,
+  manifest jsonb,
+  manifest_sha256 char(64),
+  finalized_by_user_id uuid REFERENCES users(id),
+  finalized_at timestamptz,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((status = 'FINAL') = (finalized_at IS NOT NULL)),
+  CHECK (status <> 'FINAL' OR (output_version_id IS NOT NULL AND manifest_sha256 IS NOT NULL AND total_pages > 0))
+);
+CREATE INDEX IF NOT EXISTS court_bundles_matter_idx ON court_bundles (matter_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS court_bundle_items (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  bundle_id uuid NOT NULL REFERENCES court_bundles(id) ON DELETE CASCADE,
+  position integer NOT NULL CHECK (position >= 1),
+  document_version_id uuid NOT NULL REFERENCES document_versions(id),
+  description text NOT NULL CHECK (char_length(description) BETWEEN 2 AND 300),
+  document_date date,
+  certificate_id uuid REFERENCES evidence_certificates(id),
+  page_from integer,
+  page_to integer,
+  UNIQUE (bundle_id, document_version_id),
+  CONSTRAINT court_bundle_items_position_key UNIQUE (bundle_id, position) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE INDEX IF NOT EXISTS court_bundle_items_bundle_idx ON court_bundle_items (bundle_id, position);
+
+CREATE OR REPLACE FUNCTION court_bundles_guard_update() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF OLD.status = 'FINAL' THEN
+    RAISE EXCEPTION 'BUNDLE_FINAL: a final bundle cannot change; start a new one' USING ERRCODE = 'check_violation';
+  END IF;
+  IF (NEW.tenant_id, NEW.matter_id) IS DISTINCT FROM (OLD.tenant_id, OLD.matter_id) THEN
+    RAISE EXCEPTION 'BUNDLE_FINAL: a bundle cannot move' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS court_bundles_guard_update_trg ON court_bundles;
+CREATE TRIGGER court_bundles_guard_update_trg BEFORE UPDATE ON court_bundles
+  FOR EACH ROW EXECUTE FUNCTION court_bundles_guard_update();
+
+-- Items change only while their bundle is a draft.
+CREATE OR REPLACE FUNCTION court_bundle_items_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+DECLARE
+  v_status text;
+BEGIN
+  SELECT status INTO v_status FROM court_bundles WHERE id = COALESCE(NEW.bundle_id, OLD.bundle_id);
+  IF v_status = 'FINAL' THEN
+    RAISE EXCEPTION 'BUNDLE_FINAL: a final bundle cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF TG_OP = 'UPDATE' AND (NEW.bundle_id, NEW.tenant_id, NEW.matter_id) IS DISTINCT FROM (OLD.bundle_id, OLD.tenant_id, OLD.matter_id) THEN
+    RAISE EXCEPTION 'BUNDLE_FINAL: an item cannot move bundle' USING ERRCODE = 'check_violation';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS court_bundle_items_guard_trg ON court_bundle_items;
+CREATE TRIGGER court_bundle_items_guard_trg BEFORE INSERT OR UPDATE OR DELETE ON court_bundle_items
+  FOR EACH ROW EXECUTE FUNCTION court_bundle_items_guard();
+
+ALTER TABLE evidence_certificates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE evidence_certificates FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS evidence_certificates_workspace ON evidence_certificates;
+CREATE POLICY evidence_certificates_workspace ON evidence_certificates
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+ALTER TABLE court_bundles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE court_bundles FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS court_bundles_workspace ON court_bundles;
+CREATE POLICY court_bundles_workspace ON court_bundles
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+ALTER TABLE court_bundle_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE court_bundle_items FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS court_bundle_items_workspace ON court_bundle_items;
+CREATE POLICY court_bundle_items_workspace ON court_bundle_items
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
 `;

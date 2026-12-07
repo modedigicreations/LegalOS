@@ -1370,3 +1370,9 @@ dialog.dialog::backdrop {
 .notice-list li {
   padding: 0.25rem 0;
 }
+.certificate {
+  white-space: pre-wrap;
+  font-family: Georgia, 'Times New Roman', serif;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}

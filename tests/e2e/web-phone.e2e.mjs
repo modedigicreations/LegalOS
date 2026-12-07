@@ -513,6 +513,60 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await noOverflow('client money firm page');
   }
 
+  // ---------- s.84 certificate and court bundle ----------
+  {
+    await page.goto(`${matterUrl}?tab=evidence`);
+    await page.getByRole('heading', { name: 's.84 certificates' }).waitFor();
+    await openDetails('Prepare a certificate');
+    await page.getByRole('checkbox', { name: /Deed of Assignment/ }).check();
+    await page.getByLabel('Who signs', { exact: true }).fill('Ngozi Okafor');
+    await page.getByLabel('Their position', { exact: true }).fill('Purchaser');
+    await page.getByLabel('Activities the computer was used for', { exact: true }).fill('her personal correspondence and the purchase of 14 Bourdillon Road');
+    await page.getByLabel('Used regularly from', { exact: true }).fill('2026-01-01');
+    await page.getByLabel('Until', { exact: true }).fill('2026-11-30');
+    await page.getByLabel('Devices', { exact: true }).fill('HP EliteBook 840 G8 laptop');
+    await page.getByLabel('How the documents were produced', { exact: true }).fill('typed in Microsoft Word and saved as a text file');
+    await page.getByLabel('Signed at (place)', { exact: true }).fill('Lagos');
+    await shot('11i-s84-form');
+    await noOverflow('s.84 certificate form');
+    await page.getByRole('button', { name: 'Draft certificate' }).click();
+    await page.locator('.flash', { hasText: 'Certificate drafted' }).waitFor();
+    await page.getByRole('button', { name: 'Finalise and lock' }).click();
+    await page.locator('.flash', { hasText: 'Certificate finalised' }).waitFor();
+    check('s.84 certificate finalised', (await page.locator('.badge', { hasText: 'Final' }).count()) >= 1);
+    await page.getByRole('link', { name: /Ngozi Okafor: 1 document/ }).click();
+    const certText = await page.locator('[data-testid="certificate-text"]').innerText();
+    check('certificate cites s.84 and fingerprints the document', /84/.test(certText) && /[0-9a-f]{64}/.test(certText), certText.slice(0, 200));
+    await shot('11j-s84-certificate');
+    await noOverflow('s.84 certificate');
+
+    await page.goto(`${matterUrl}?tab=evidence`);
+    await openDetails('Start a bundle');
+    await page.getByLabel('Bundle title', { exact: true }).fill("Claimant's bundle of documents");
+    await page.getByLabel('Exhibit prefix (optional)', { exact: true }).fill('C');
+    await page.getByRole('button', { name: 'Start bundle' }).click();
+    await page.getByRole('link', { name: 'Add documents to the new bundle' }).click();
+    await page.getByRole('heading', { level: 1, name: "Claimant's bundle of documents" }).waitFor();
+    await openDetails('Add a document');
+    await page.getByLabel('Document', { exact: true }).selectOption({ label: 'Deed of Assignment (draft)' });
+    await page.getByLabel('s.84 certificate', { exact: true }).selectOption({ index: 1 });
+    await page.getByRole('button', { name: 'Add to bundle' }).click();
+    await page.locator('.flash', { hasText: 'Added to the bundle' }).waitFor();
+    check('first exhibit numbered C1', (await page.locator('[data-testid="bundle-items"] strong', { hasText: 'C1' }).count()) === 1);
+    const [draft] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Download draft' }).click()]);
+    check('draft bundle downloads as a PDF', draft.suggestedFilename().endsWith('.pdf'), draft.suggestedFilename());
+    await shot('11k-bundle-draft');
+    await noOverflow('bundle draft');
+    await page.getByRole('button', { name: 'Finish bundle' }).click();
+    await page.locator('.flash', { hasText: 'Bundle finished' }).waitFor();
+    await page.locator('[data-testid="bundle-final"]').waitFor();
+    const [final] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Download PDF' }).click()]);
+    check('final bundle downloads as a PDF', final.suggestedFilename().endsWith('.pdf'), final.suggestedFilename());
+    check('finished bundle cannot be edited', (await page.getByRole('button', { name: 'Remove' }).count()) === 0);
+    await shot('11l-bundle-final');
+    await noOverflow('bundle final');
+  }
+
   // ---------- add a client party with portal access ----------
   await page.goto(`${matterUrl}?tab=people`);
   await openDetails('Add a party');
@@ -542,9 +596,11 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
 
   // share the deed with portal parties (party_visibility:grant -> step-up)
   await page.goto(`${matterUrl}?tab=documents`);
-  await openDetails('Sharing');
-  await page.getByLabel('Who can see it', { exact: true }).last().selectOption('ALL_PORTAL_PARTIES');
-  await page.getByRole('button', { name: 'Save sharing' }).click();
+  // The finished court bundle is also in the vault now; share only the deed.
+  const deedCard = page.locator('#vault ~ ul > li').filter({ has: page.locator(':scope > .title', { hasText: 'Deed of Assignment (draft)' }) });
+  await deedCard.locator('summary', { hasText: 'Sharing' }).click();
+  await deedCard.getByLabel('Who can see it', { exact: true }).selectOption('ALL_PORTAL_PARTIES');
+  await deedCard.getByRole('button', { name: 'Save sharing' }).click();
   await stepUpIfAsked(secret);
   await page.locator('.notice-ok', { hasText: 'Sharing updated' }).waitFor({ timeout: 10000 }).catch(() => {});
   check('document shared to portal', (await page.locator('.notice-ok', { hasText: 'Sharing updated' }).count()) === 1);

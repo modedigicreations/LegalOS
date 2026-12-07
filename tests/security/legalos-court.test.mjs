@@ -341,6 +341,60 @@ describe('LegalOS court diary', () => {
     assert.equal(vac.status, 201, JSON.stringify(vac.body));
   });
 
+  it('audit fixes: court dates stay in step, suit numbers stay unique, departed counsel never blocks saving', async () => {
+    const c3 = await post(`/api/v1/matters/${matterId}/court/cases`, {
+      court: 'FHC',
+      courtName: 'Federal High Court, Lagos',
+      suitNumber: 'FHC/L/CS/77/2026',
+      ourSide: 'DEFENDANT',
+      firstHearing: { date: yesterday, purpose: 'MENTION', appearingUserId: paralegalId },
+    });
+    assert.equal(c3.status, 201, JSON.stringify(c3.body));
+    const hearingOb = (await adminPool.query('SELECT obligation_id FROM court_hearings WHERE id = $1', [c3.body.hearingId])).rows[0].obligation_id;
+
+    // The court date's reminder can't be cancelled or moved behind the diary's back.
+    const cancel = await post(`/api/v1/matters/${matterId}/obligations/${hearingOb}/cancel`, { reason: 'Trying to cancel a court date' });
+    assert.equal(cancel.status, 409);
+    const move = await apiFetch(baseUrl, `/api/v1/matters/${matterId}/obligations/${hearingOb}`, {
+      method: 'PATCH',
+      headers: auth,
+      body: { dueDateIso: new Date(Date.now() + 9 * 86_400_000).toISOString() },
+    });
+    assert.equal(move.status, 409);
+
+    // Renaming a case to another case's suit number is refused cleanly.
+    const clash = await apiFetch(baseUrl, `/api/v1/matters/${matterId}/court/cases/${c3.body.caseId}`, {
+      method: 'PATCH',
+      headers: auth,
+      body: { suitNumber: 'ID/1234/2026' },
+    });
+    assert.equal(clash.status, 409);
+
+    // Last time's counsel has left: the next date falls to the person recording.
+    await adminPool.query('UPDATE tenant_members SET is_active = false WHERE user_id = $1', [paralegalId]);
+    try {
+      const res = await post(`/api/v1/matters/${matterId}/court/hearings/${c3.body.hearingId}/outcome`, {
+        outcome: 'ADJOURNED',
+        nextHearing: { date: addCalendarDays(today, 21), purpose: 'HEARING' },
+        deadlines: [{ ruleId: 'FHC_DEFENCE', startDate: today }],
+      });
+      assert.equal(res.status, 201, JSON.stringify(res.body));
+      const partnerId = (await adminPool.query("SELECT id FROM users WHERE email = 'amina@bellochambers.ng'")).rows[0].id;
+      const next = (await adminPool.query('SELECT appearing_user_id FROM court_hearings WHERE id = $1', [res.body.nextHearingId])).rows[0];
+      assert.equal(next.appearing_user_id, partnerId);
+      const dl = (await adminPool.query('SELECT responsible_user_id FROM obligations WHERE id = $1', [res.body.deadlines[0].obligationId])).rows[0];
+      assert.equal(dl.responsible_user_id, partnerId);
+      // One client update for the adjournment, not a second "court date" line.
+      const events = await adminPool.query(
+        "SELECT event_type FROM timeline_events WHERE matter_id = $1 AND occurred_at > now() - interval '1 minute' AND summary LIKE '%FHC/L/CS/77/2026%'",
+        [matterId],
+      );
+      assert.deepEqual(events.rows.map((e) => e.event_type).sort(), ['COURT_CASE_ADDED', 'COURT_DATE_SET', 'COURT_OUTCOME'], 'case, first date and outcome only');
+    } finally {
+      await adminPool.query('UPDATE tenant_members SET is_active = true WHERE user_id = $1', [paralegalId]);
+    }
+  });
+
   it('keeps firms apart and keeps court history from being deleted', async () => {
     assert.equal((await get(`/api/v1/matters/${matterId}/court`, otherFirmAuth)).status, 404);
     const list = await get('/api/v1/court/cause-list', otherFirmAuth);

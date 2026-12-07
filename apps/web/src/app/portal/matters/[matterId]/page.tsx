@@ -37,6 +37,63 @@ interface PortalView {
   timeline: Row[];
   myIntakeSubmissions: Row[];
   courtDates?: Row[];
+  clientMoney?: {
+    held: Array<{ currency: string; balanceMinor: number }>;
+    entries: Array<{
+      id: string;
+      entryDate: string;
+      entryType: string;
+      direction: 'IN' | 'OUT';
+      amountMinor: number;
+      currency: string;
+      counterparty: string;
+      purpose: string;
+      balanceAfterMinor: number;
+    }>;
+  };
+}
+
+const MONEY_WORDS: Record<string, string> = {
+  RECEIPT: 'Received from',
+  PAYMENT: 'Paid to',
+  TRANSFER_TO_OFFICE: 'Our billed fees',
+  REFUND: 'Refunded to',
+  REVERSAL: 'Correction',
+};
+
+function MoneyHeld({ money }: { money: NonNullable<PortalView['clientMoney']> }) {
+  return (
+    <section className="card" aria-labelledby="money-h">
+      <h2 id="money-h">Money held for you</h2>
+      <div className="next-date" data-testid="portal-money-held">
+        {money.held.map((h) => (
+          <div key={h.currency} className="money-total">
+            {formatMoney(h.balanceMinor, h.currency)}
+          </div>
+        ))}
+        <div className="meta">Held in the firm&apos;s client account, separate from the firm&apos;s own money.</div>
+      </div>
+      <ul className="list">
+        {money.entries.slice(0, 50).map((e) => (
+          <li key={e.id}>
+            <div className="main">
+              <div className="title">
+                <span className={e.direction === 'IN' ? 'money-in' : 'money-out'}>
+                  {e.direction === 'IN' ? '+' : '−'}
+                  {formatMoney(e.amountMinor, e.currency)}
+                </span>{' '}
+                · {MONEY_WORDS[e.entryType] ?? 'Movement'}
+                {e.entryType === 'TRANSFER_TO_OFFICE' || e.entryType === 'REVERSAL' ? '' : ` ${e.counterparty}`}
+              </div>
+              <div className="meta">
+                {courtDay(e.entryDate)} · {e.purpose} · balance {formatMoney(e.balanceAfterMinor, e.currency)}
+              </div>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 }
 
 const PURPOSE_WORDS: Record<string, string> = {
@@ -210,6 +267,7 @@ export default function PortalMatter() {
       </div>
 
       {data.courtDates?.length ? <CourtDates dates={data.courtDates} /> : null}
+      {data.clientMoney?.entries.length ? <MoneyHeld money={data.clientMoney} /> : null}
 
       {data.milestones.length ? (
         <section className="card">

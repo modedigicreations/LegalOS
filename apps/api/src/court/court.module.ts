@@ -439,6 +439,11 @@ export class CourtService {
         courtroom: input.courtroom !== undefined ? input.courtroom || null : c.courtroom,
         other_side: input.otherSide !== undefined ? input.otherSide || null : c.other_side,
       };
+      const clash = await client.query(
+        'SELECT 1 FROM court_cases WHERE matter_id = $1 AND lower(suit_number) = lower($2) AND id <> $3',
+        [matterId, next.suit_number, caseId],
+      );
+      if (clash.rowCount) throw new ConflictException('Another case on this matter already has that suit number.');
       await client.query(
         `UPDATE court_cases SET court_name = $1, division = $2, suit_number = $3, judge = $4, courtroom = $5,
                 other_side = $6, updated_at = now() WHERE id = $7`,
@@ -464,6 +469,21 @@ export class CourtService {
 
   // ─── Hearings ──────────────────────────────────────────────────────────
 
+  /**
+   * The suggested person (e.g. last time's counsel) if they can still work on
+   * this matter; otherwise the person recording. Someone who has left the
+   * firm or been walled off shouldn't block saving what happened in court.
+   */
+  private async eligibleOr(client: PoolClient, actor: WorkspaceClaims, matter: MatterRow, suggested: string | null | undefined) {
+    if (!suggested) return actor.sub;
+    try {
+      await assertEligibleResponsible(client, actor.tenantId, matter, suggested);
+      return suggested;
+    } catch {
+      return actor.sub;
+    }
+  }
+
   /** Inserts a scheduled court date plus its HEARING_DATE obligation and reminders. */
   private async insertHearing(
     client: PoolClient,
@@ -472,9 +492,10 @@ export class CourtService {
     c: CaseRow,
     h: { date: string; time?: string; purpose: HearingPurpose; appearingUserId?: string; shareWithClient: boolean },
     previousHearingId: string | null,
+    opts: { defaultAppearingUserId?: string | null; announce?: boolean } = {},
   ): Promise<string> {
     if (c.status === 'CONCLUDED') throw new ConflictException('This case is concluded. Add a new case for an appeal.');
-    const appearing = h.appearingUserId ?? actor.sub;
+    const appearing = h.appearingUserId ?? (await this.eligibleOr(client, actor, matter, opts.defaultAppearingUserId));
     await assertEligibleResponsible(client, actor.tenantId, matter, appearing);
     const open = await client.query<{ hearing_date: string }>(
       `SELECT to_char(hearing_date, 'YYYY-MM-DD') AS hearing_date FROM court_hearings WHERE case_id = $1 AND status = 'SCHEDULED'`,
@@ -525,19 +546,22 @@ export class CourtService {
       [actor.tenantId, matter.id, c.id, h.date, h.time ?? null, h.purpose, appearing, h.shareWithClient, previousHearingId, obligationId, actor.sub],
     );
     const hearingId = ins.rows[0]!.id;
-    const vis = portalScope(h.shareWithClient);
-    await client.query(
-      `INSERT INTO timeline_events (tenant_id, matter_id, event_type, summary, actor_label, visibility_scope, visible_to_party_roles)
-       VALUES ($1,$2,'COURT_DATE_SET',$3,$4,$5,$6)`,
-      [
-        actor.tenantId,
-        matter.id,
-        `Court date: ${prettyDate(h.date)}${h.time ? ` at ${h.time}` : ''} for ${purposeLabel.toLowerCase()} (${c.suit_number}).`,
-        'Your legal team',
-        vis.scope,
-        vis.roles,
-      ],
-    );
+    // When the date comes from recording an outcome, that update already tells the client.
+    if (opts.announce !== false) {
+      const vis = portalScope(h.shareWithClient);
+      await client.query(
+        `INSERT INTO timeline_events (tenant_id, matter_id, event_type, summary, actor_label, visibility_scope, visible_to_party_roles)
+         VALUES ($1,$2,'COURT_DATE_SET',$3,$4,$5,$6)`,
+        [
+          actor.tenantId,
+          matter.id,
+          `Court date: ${prettyDate(h.date)}${h.time ? ` at ${h.time}` : ''} for ${purposeLabel.toLowerCase()} (${c.suit_number}).`,
+          'Your legal team',
+          vis.scope,
+          vis.roles,
+        ],
+      );
+    }
     await this.audit.appendEvent(client, {
       tenantId: actor.tenantId,
       matterId: matter.id,
@@ -646,8 +670,9 @@ export class CourtService {
           actor,
           matter,
           c,
-          { ...input.nextHearing, appearingUserId: input.nextHearing.appearingUserId ?? h.appearing_user_id ?? undefined, shareWithClient: input.shareWithClient },
+          { ...input.nextHearing, shareWithClient: input.shareWithClient },
           hearingId,
+          { defaultAppearingUserId: h.appearing_user_id, announce: false },
         );
         await client.query('UPDATE court_hearings SET next_hearing_id = $1 WHERE id = $2', [nextHearingId, hearingId]);
       }
@@ -667,7 +692,7 @@ export class CourtService {
         if (!rule.courts.includes(c.court_code)) {
           throw new BadRequestException(`"${rule.title}" does not apply to the ${COURT_LABELS[c.court_code]}.`);
         }
-        const responsible = d.responsibleUserId ?? h.appearing_user_id ?? actor.sub;
+        const responsible = d.responsibleUserId ?? (await this.eligibleOr(client, actor, matter, h.appearing_user_id));
         await assertEligibleResponsible(client, actor.tenantId, matter, responsible);
         const calc = computeCourtDeadline(d.startDate, rule.amount, rule.unit, cal);
         const due = lagosInstant(calc.dueDate, FILING_CUTOFF);

@@ -1206,3 +1206,41 @@ dialog.dialog::backdrop {
 .court-history .title {
   overflow-wrap: anywhere;
 }
+
+/* ---------- client money ---------- */
+.stats-money {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (min-width: 720px) {
+  .stats-money {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.stats-money .value {
+  font-size: 1.25rem;
+  white-space: nowrap;
+}
+.money-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.stats-money .stat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+.money-in {
+  color: var(--ok-text);
+  font-weight: 700;
+}
+.money-out {
+  font-weight: 700;
+}
+.money-total {
+  font-size: 1.5rem;
+  font-weight: 800;
+  white-space: nowrap;
+}

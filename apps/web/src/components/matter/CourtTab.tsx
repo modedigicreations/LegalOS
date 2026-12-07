@@ -180,6 +180,14 @@ function RecordOutcome({ matterId, c, h, staff, onDone }: { matterId: string; c:
   const needsNext = outcome === 'ADJOURNED' || outcome === 'COURT_DID_NOT_SIT';
   const concludes = outcome === 'JUDGMENT_DELIVERED' || outcome === 'STRUCK_OUT' || outcome === 'SETTLED';
   const allowsNext = !concludes;
+  // Offer the rules that fit what happened: appeal periods after a decision,
+  // pleading and address deadlines otherwise.
+  const visibleRules = c.rules.filter((r) => {
+    const appeal = r.id.startsWith('APPEAL_');
+    if (outcome === 'RULING_DELIVERED') return !appeal || r.id.endsWith('_INTERLOCUTORY');
+    if (concludes) return appeal && r.id.endsWith('_FINAL');
+    return !appeal;
+  });
   return (
     <form
       aria-label={`What happened on ${fmtDay(h.hearing_date)}`}
@@ -212,7 +220,13 @@ function RecordOutcome({ matterId, c, h, staff, onDone }: { matterId: string; c:
       <ActionStatus error={action.error} message={action.message} />
       <div className="form-grid">
         <Field label="What happened">
-          <select value={outcome} onChange={(e) => setOutcome(e.target.value)}>
+          <select
+            value={outcome}
+            onChange={(e) => {
+              setOutcome(e.target.value);
+              setDeadlines([]);
+            }}
+          >
             <Options values={HearingOutcomeSchema.options} labels={HEARING_OUTCOME_LABELS} />
           </select>
         </Field>
@@ -243,7 +257,7 @@ function RecordOutcome({ matterId, c, h, staff, onDone }: { matterId: string; c:
           <textarea maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
         </Field>
       </div>
-      <RuleDeadlinePicker rules={c.rules} defaultStart={h.hearing_date} value={deadlines} onChange={setDeadlines} />
+      <RuleDeadlinePicker rules={visibleRules} defaultStart={h.hearing_date} value={deadlines} onChange={setDeadlines} />
       <Check label="Tell the client in their portal" checked={share} onChange={setShare} />
       {share ? (
         <Field label="Message for the client (optional)" hint="Leave blank for a plain summary of the date and next step.">

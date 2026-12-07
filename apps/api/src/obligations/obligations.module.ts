@@ -127,6 +127,14 @@ export class ObligationsService {
     return res.rows[0];
   }
 
+  /** A court date's reminder follows the court diary; changing it here would leave the two out of step. */
+  private async assertNotCourtDate(client: PoolClient, obligationId: string) {
+    const linked = await client.query('SELECT 1 FROM court_hearings WHERE obligation_id = $1', [obligationId]);
+    if (linked.rowCount) {
+      throw new ConflictException('COURT_DATE: This is a court date. Change it in the Court tab: record what happened, or vacate it.');
+    }
+  }
+
   async createObligation(actor: WorkspaceClaims, matterId: string, rawBody: unknown) {
     const input = parseOrThrow(CreateObligationSchema, rawBody);
     const dueDate = new Date(input.dueDateIso);
@@ -220,6 +228,7 @@ export class ObligationsService {
       async (client) => {
         const matter = await loadMatter(client, matterId);
         const ob = await this.lockObligation(client, matterId, obligationId);
+        await this.assertNotCourtDate(client, obligationId);
         if (ob.status === 'FULFILLED' || ob.status === 'CANCELLED') {
           throw new ConflictException(`OBLIGATION_CLOSED: ${ob.status} obligations cannot be edited.`);
         }
@@ -294,6 +303,7 @@ export class ObligationsService {
       async (client) => {
         await loadMatter(client, matterId);
         const ob = await this.lockObligation(client, matterId, obligationId);
+        await this.assertNotCourtDate(client, obligationId);
         if (ob.status === 'FULFILLED' || ob.status === 'CANCELLED') {
           throw new ConflictException(`OBLIGATION_CLOSED: obligation is already ${ob.status}.`);
         }
@@ -340,6 +350,7 @@ export class ObligationsService {
       async (client) => {
         await loadMatter(client, matterId);
         const ob = await this.lockObligation(client, matterId, obligationId);
+        await this.assertNotCourtDate(client, obligationId);
         if (ob.status === 'FULFILLED' || ob.status === 'CANCELLED') {
           throw new ConflictException(`OBLIGATION_CLOSED: obligation is already ${ob.status}.`);
         }

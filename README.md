@@ -118,6 +118,32 @@ the person dismisses it or an admin withdraws it, and can also be emailed
 (sent in the background; a restart resumes without emailing anyone twice).
 Posting and withdrawing need the admin's authenticator code.
 
+## Client account (trust money)
+
+Money the firm holds for clients, kept matter by matter and per designated client bank account
+(Workspace → **Client money**, and the **Client money** tab on each matter).
+
+- **Money in** is recorded at once, with the date it reached the account, who paid it and why, and optional evidence from the Matter Vault. The client can be told on their portal.
+- **Money out** (payment to a third party, transfer of billed fees to the office account, refund) is a request. Someone **other than the requester** with `client_money:approve` must approve it. Where the firm requires MFA step-up, approval asks for an authenticator code.
+- **No matter is ever overdrawn.** A request can't promise more than the client holds after other pending payouts. On approval, a database trigger locks that matter's money in that account and refuses any posting that would take the balance below zero, so one client's money can never pay for another, even when two approvals race.
+- **Fees** can only be taken once billed (`INVOICED`), for no more than the fee, once. Approval marks the fee `PAID`, which is final. If the money goes back, record it as a receipt from the office account.
+- **Nothing is edited or deleted.** The app role cannot delete entries. The trigger allows only one change: a pending payout being approved or rejected. A mistake is put right with a reversal, which is itself checked against the balance and can't be reversed again.
+- **Reconciliation:** enter the closing balance from the bank statement. LegalOS shows the ledger at that date and the balance per matter, needs an explanation for any difference, and freezes the signed-off result (no update or delete). An account not reconciled for 31 days is flagged.
+- **Dormant balances:** money that hasn't moved for a year is flagged so the firm returns it or gets instructions.
+- **Client statement:** the portal shows clients with the CLIENT role every posted movement on their matter, with a running balance. It never shows approval notes or rejected requests.
+
+Permissions:
+
+| Permission | Who |
+| --- | --- |
+| `client_money:read` | Partners, lawyers, paralegals, finance, compliance officer |
+| `client_money:record` | Partners, lawyers, paralegals, finance |
+| `client_money:approve` (step-up) | Managing partner, partners |
+| `client_money:reconcile` (accounts and reconciliation) | Managing partner, partners, finance |
+
+LegalOS keeps the ledger. It does not move money at the bank. Check the firm's obligations under the
+Rules of Professional Conduct and its regulators' guidance on client accounts.
+
 ## Password reset
 
 `/forgot-password` emails a single-use link valid for 30 minutes (only its

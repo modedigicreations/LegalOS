@@ -1001,6 +1001,10 @@ REVOKE DELETE ON court_bundles FROM legalos_app;
 -- Completion steps are reset to PENDING, never deleted
 REVOKE DELETE ON property_completion_steps FROM legalos_app;
 REVOKE DELETE ON property_completions FROM legalos_app;
+-- CAC registers keep their history; filings are marked not needed, never deleted
+REVOKE DELETE ON cac_entities FROM legalos_app;
+REVOKE DELETE ON cac_people FROM legalos_app;
+REVOKE DELETE ON cac_filings FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -2171,6 +2175,131 @@ CREATE POLICY property_completion_steps_portal ON property_completion_steps
     EXISTS (SELECT 1 FROM property_completions pc
              WHERE pc.matter_id = property_completion_steps.matter_id AND pc.share_with_client
                AND can_portal_view_item(pc.matter_id, 'SELECTED_PARTY_ROLES', pc.visible_to_party_roles))
+  );
+`;
+
+export const LEGALOS_CAC_SQL = `
+-- CAC secretarial: entities a firm looks after for a client matter
+CREATE TABLE IF NOT EXISTS cac_entities (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  entity_type text NOT NULL CHECK (entity_type IN ('PRIVATE_COMPANY','PUBLIC_COMPANY','GUARANTEE_COMPANY','BUSINESS_NAME','INCORPORATED_TRUSTEES')),
+  name text NOT NULL,
+  registration_number text NOT NULL,
+  registered_on date NOT NULL,
+  registered_address text NOT NULL,
+  agm_exempt boolean NOT NULL DEFAULT false,
+  last_agm_on date,
+  share_with_client boolean NOT NULL DEFAULT true,
+  status text NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','STRUCK_OFF','WOUND_UP')),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, entity_type, registration_number)
+);
+CREATE INDEX IF NOT EXISTS cac_entities_matter_idx ON cac_entities (matter_id);
+
+CREATE TABLE IF NOT EXISTS cac_people (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  entity_id uuid NOT NULL REFERENCES cac_entities(id) ON DELETE CASCADE,
+  role text NOT NULL CHECK (role IN ('DIRECTOR','SECRETARY','SHAREHOLDER','PSC','PROPRIETOR','PARTNER','TRUSTEE')),
+  full_name text NOT NULL,
+  nationality text,
+  address text,
+  appointed_on date NOT NULL,
+  ceased_on date,
+  cease_reason text,
+  shares_held bigint CHECK (shares_held IS NULL OR shares_held > 0),
+  share_class text,
+  control_nature text,
+  control_percent numeric(5,2),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (ceased_on IS NULL OR ceased_on >= appointed_on)
+);
+CREATE INDEX IF NOT EXISTS cac_people_entity_idx ON cac_people (entity_id, role);
+
+-- People leave the register by being ceased; the history is kept.
+CREATE OR REPLACE FUNCTION cac_people_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF OLD.ceased_on IS NOT NULL THEN
+    RAISE EXCEPTION 'CAC_REGISTER_HISTORY: a ceased entry cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF (NEW.entity_id, NEW.role, NEW.full_name, NEW.appointed_on, NEW.created_at)
+     IS DISTINCT FROM (OLD.entity_id, OLD.role, OLD.full_name, OLD.appointed_on, OLD.created_at) THEN
+    RAISE EXCEPTION 'CAC_REGISTER_HISTORY: only the cessation can be recorded' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS cac_people_guard_trg ON cac_people;
+CREATE TRIGGER cac_people_guard_trg BEFORE UPDATE ON cac_people FOR EACH ROW EXECUTE FUNCTION cac_people_guard();
+
+CREATE TABLE IF NOT EXISTS cac_filings (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  entity_id uuid NOT NULL REFERENCES cac_entities(id) ON DELETE CASCADE,
+  filing_type text NOT NULL CHECK (filing_type IN ('ANNUAL_RETURN','AGM','CHANGE_OF_DIRECTORS','CHANGE_OF_SECRETARY',
+    'ALLOTMENT_OF_SHARES','TRANSFER_OF_SHARES','PSC_NOTICE','REGISTERED_ADDRESS','CHANGE_OF_PARTNERS','CHANGE_OF_TRUSTEES','OTHER')),
+  title text NOT NULL,
+  period_year integer,
+  basis text,
+  due_date date NOT NULL,
+  status text NOT NULL DEFAULT 'DUE' CHECK (status IN ('DUE','FILED','NOT_NEEDED')),
+  filed_on date,
+  cac_reference text,
+  note text,
+  evidence_document_version_id uuid REFERENCES document_versions(id),
+  triggered_by_person_id uuid REFERENCES cac_people(id),
+  obligation_id uuid REFERENCES obligations(id),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (status <> 'FILED' OR filed_on IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS cac_filings_entity_idx ON cac_filings (entity_id, due_date);
+CREATE INDEX IF NOT EXISTS cac_filings_tenant_due_idx ON cac_filings (tenant_id, status, due_date);
+-- One annual return and one AGM per entity per year.
+CREATE UNIQUE INDEX IF NOT EXISTS cac_filings_yearly_uniq ON cac_filings (entity_id, filing_type, period_year)
+  WHERE filing_type IN ('ANNUAL_RETURN','AGM');
+
+ALTER TABLE cac_entities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cac_entities FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS cac_entities_workspace ON cac_entities;
+CREATE POLICY cac_entities_workspace ON cac_entities
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS cac_entities_portal ON cac_entities;
+CREATE POLICY cac_entities_portal ON cac_entities
+  FOR SELECT USING (
+    cac_entities.share_with_client
+    AND can_portal_view_item(cac_entities.matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT']::text[])
+  );
+
+ALTER TABLE cac_people ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cac_people FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS cac_people_workspace ON cac_people;
+CREATE POLICY cac_people_workspace ON cac_people
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+
+ALTER TABLE cac_filings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cac_filings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS cac_filings_workspace ON cac_filings;
+CREATE POLICY cac_filings_workspace ON cac_filings
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS cac_filings_portal ON cac_filings;
+CREATE POLICY cac_filings_portal ON cac_filings
+  FOR SELECT USING (
+    EXISTS (SELECT 1 FROM cac_entities e
+             WHERE e.id = cac_filings.entity_id AND e.share_with_client
+               AND can_portal_view_item(e.matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT']::text[]))
   );
 `;
 

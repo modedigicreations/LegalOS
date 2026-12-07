@@ -14,6 +14,7 @@ import { DeadlinesTab } from '@/components/matter/DeadlinesTab';
 import { CourtTab } from '@/components/matter/CourtTab';
 import { EvidenceTab } from '@/components/matter/EvidenceTab';
 import { CompletionTab } from '@/components/matter/CompletionTab';
+import { CacTab } from '@/components/matter/CacTab';
 import { ClientMoneyTab } from '@/components/matter/ClientMoneyTab';
 import { FeesTab } from '@/components/matter/FeesTab';
 import { MatterContractsTab } from '@/components/matter/MatterContractsTab';
@@ -33,6 +34,7 @@ const TABS = [
   { id: 'fees', label: 'Fees' },
   { id: 'money', label: 'Client money' },
   { id: 'contracts', label: 'Contracts', contractsOnly: true },
+  { id: 'cac', label: 'Company secretarial', corporateOnly: true },
   { id: 'people', label: 'People' },
   { id: 'intake', label: 'Client uploads' },
   { id: 'activity', label: 'Activity' },
@@ -60,8 +62,12 @@ function MatterInner() {
 
   const isProperty = data.matter.module === 'PROPERTY';
   const isContracts = data.matter.module === 'CONTRACTS';
+  const isCorporate = isContracts || data.matter.module === 'COMPLIANCE';
   const tabs = TABS.filter(
-    (t) => (!('propertyOnly' in t) || isProperty) && (!('contractsOnly' in t) || isContracts),
+    (t) =>
+      (!('propertyOnly' in t) || isProperty) &&
+      (!('contractsOnly' in t) || isContracts) &&
+      (!('corporateOnly' in t) || isCorporate),
   );
   const tab = tabs.find((t) => t.id === params.get('tab'))?.id ?? 'overview';
   const props = { matterId, dossier: data, reload, staff };
@@ -114,6 +120,7 @@ function MatterInner() {
       {tab === 'fees' ? <FeesTab {...props} /> : null}
       {tab === 'money' ? <ClientMoneyTab {...props} /> : null}
       {tab === 'contracts' ? <MatterContractsTab {...props} /> : null}
+      {tab === 'cac' ? <CacTab {...props} /> : null}
       {tab === 'people' ? <PeopleTab {...props} /> : null}
       {tab === 'intake' ? <IntakeTab {...props} /> : null}
       {tab === 'activity' ? <ActivityTab {...props} /> : null}

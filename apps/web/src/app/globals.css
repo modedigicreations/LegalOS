@@ -1376,3 +1376,54 @@ dialog.dialog::backdrop {
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
+.progress {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  overflow: hidden;
+  margin: 8px 0;
+}
+.progress > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.steps > .step {
+  position: relative;
+  padding: 10px 0 10px 26px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.steps > .step:last-child {
+  border-bottom: 0;
+}
+.steps > .step::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 15px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  background: transparent;
+}
+.steps > .step-done::before {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.steps > .step-not_needed {
+  opacity: 0.6;
+}
+.steps > .step-current::before {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.steps .title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}

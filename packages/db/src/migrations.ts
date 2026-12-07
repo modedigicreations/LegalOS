@@ -998,6 +998,9 @@ REVOKE DELETE ON fee_note_payment_notices FROM legalos_app;
 -- Evidence: certificates are withdrawn and bundles finalised, never deleted
 REVOKE DELETE ON evidence_certificates FROM legalos_app;
 REVOKE DELETE ON court_bundles FROM legalos_app;
+-- Completion steps are reset to PENDING, never deleted
+REVOKE DELETE ON property_completion_steps FROM legalos_app;
+REVOKE DELETE ON property_completions FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -2107,6 +2110,65 @@ DROP POLICY IF EXISTS client_money_recs_tenant ON client_money_reconciliations;
 CREATE POLICY client_money_recs_tenant ON client_money_reconciliations
   FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
   WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+`;
+
+export const LEGALOS_PROPERTY_SQL = `
+-- Property completion tracker: one settings row per matter, one row per step
+CREATE TABLE IF NOT EXISTS property_completions (
+  matter_id uuid PRIMARY KEY REFERENCES matters(id) ON DELETE CASCADE,
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  share_with_client boolean NOT NULL DEFAULT true,
+  target_completion_date date,
+  updated_by_user_id uuid REFERENCES users(id),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS property_completion_steps (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  step_code text NOT NULL CHECK (step_code IN (
+    'OFFER_ACCEPTED','SEARCHES_DONE','CONTRACT_SIGNED','PRICE_PAID','DEED_EXECUTED',
+    'DEED_STAMPED','CONSENT_APPLIED','CONSENT_GRANTED','REGISTERED','POSSESSION')),
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','DONE','NOT_NEEDED')),
+  done_on date,
+  reference text,
+  note text,
+  evidence_document_version_id uuid REFERENCES document_versions(id),
+  deadline_obligation_id uuid REFERENCES obligations(id),
+  updated_by_user_id uuid REFERENCES users(id),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (matter_id, step_code),
+  CHECK (status <> 'DONE' OR done_on IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS property_completion_steps_tenant_idx ON property_completion_steps (tenant_id, matter_id);
+
+ALTER TABLE property_completions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE property_completions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS property_completions_workspace ON property_completions;
+CREATE POLICY property_completions_workspace ON property_completions
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS property_completions_portal ON property_completions;
+CREATE POLICY property_completions_portal ON property_completions
+  FOR SELECT USING (
+    property_completions.share_with_client
+    AND can_portal_view_item(property_completions.matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT','BUYER','SELLER']::text[])
+  );
+
+ALTER TABLE property_completion_steps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE property_completion_steps FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS property_completion_steps_workspace ON property_completion_steps;
+CREATE POLICY property_completion_steps_workspace ON property_completion_steps
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS property_completion_steps_portal ON property_completion_steps;
+CREATE POLICY property_completion_steps_portal ON property_completion_steps
+  FOR SELECT USING (
+    can_portal_view_item(property_completion_steps.matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT','BUYER','SELLER']::text[])
+    AND EXISTS (SELECT 1 FROM property_completions pc
+                WHERE pc.matter_id = property_completion_steps.matter_id AND pc.share_with_client)
+  );
 `;
 
 export const LEGALOS_EVIDENCE_SQL = `

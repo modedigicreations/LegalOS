@@ -985,6 +985,10 @@ REVOKE DELETE ON platform_announcements FROM legalos_app;
 -- Court records are history: cases are concluded and dates vacated, never deleted
 REVOKE DELETE ON court_cases FROM legalos_app;
 REVOKE DELETE ON court_hearings FROM legalos_app;
+-- Client money: entries are reversed, never deleted; reconciliations are signed off and frozen
+REVOKE DELETE ON client_money_entries FROM legalos_app;
+REVOKE DELETE ON client_bank_accounts FROM legalos_app;
+REVOKE UPDATE, DELETE ON client_money_reconciliations FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -1602,6 +1606,157 @@ ALTER TABLE court_non_working_days ENABLE ROW LEVEL SECURITY;
 ALTER TABLE court_non_working_days FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS court_non_working_days_tenant ON court_non_working_days;
 CREATE POLICY court_non_working_days_tenant ON court_non_working_days
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+`;
+
+// ============================================================================
+// CLIENT ACCOUNT (TRUST MONEY) LEDGER
+// Money held for clients, per matter and per designated client bank account.
+// Entries are append-only; a payout waits for a second person's approval; the
+// database refuses any posting that would take a matter's balance in an
+// account below zero.
+// ============================================================================
+export const LEGALOS_CLIENT_MONEY_SQL = `
+CREATE TABLE IF NOT EXISTS client_bank_accounts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name text NOT NULL CHECK (char_length(name) BETWEEN 3 AND 120),
+  bank_name text NOT NULL CHECK (char_length(bank_name) BETWEEN 2 AND 120),
+  account_number_last4 text NOT NULL CHECK (account_number_last4 ~ '^[0-9]{4}$'),
+  currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+  is_active boolean NOT NULL DEFAULT true,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, bank_name, account_number_last4)
+);
+
+CREATE TABLE IF NOT EXISTS client_money_entries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  bank_account_id uuid NOT NULL REFERENCES client_bank_accounts(id),
+  entry_type text NOT NULL CHECK (entry_type IN ('RECEIPT','PAYMENT','TRANSFER_TO_OFFICE','REFUND','REVERSAL')),
+  direction text NOT NULL CHECK (direction IN ('IN','OUT')),
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  currency text NOT NULL,
+  entry_date date NOT NULL,
+  counterparty text NOT NULL CHECK (char_length(counterparty) BETWEEN 2 AND 200),
+  bank_reference text,
+  purpose text NOT NULL CHECK (char_length(purpose) BETWEEN 3 AND 500),
+  fee_entry_id uuid REFERENCES fee_entries(id),
+  evidence_document_version_id uuid REFERENCES document_versions(id),
+  status text NOT NULL CHECK (status IN ('PENDING_APPROVAL','POSTED','REJECTED')),
+  reversal_of_id uuid UNIQUE REFERENCES client_money_entries(id),
+  requested_by_user_id uuid NOT NULL REFERENCES users(id),
+  decided_by_user_id uuid REFERENCES users(id),
+  decided_at timestamptz,
+  decision_note text,
+  share_with_client boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((entry_type = 'REVERSAL') = (reversal_of_id IS NOT NULL)),
+  CHECK (entry_type = 'REVERSAL' OR (entry_type = 'RECEIPT') = (direction = 'IN')),
+  CHECK (fee_entry_id IS NULL OR entry_type = 'TRANSFER_TO_OFFICE'),
+  -- Money in and reversals post at once; everything else waits for approval.
+  CHECK (entry_type IN ('RECEIPT','REVERSAL') OR status <> 'POSTED' OR decided_by_user_id IS NOT NULL),
+  -- Four eyes: whoever asked for a payout cannot approve it.
+  CHECK (status <> 'POSTED' OR decided_by_user_id IS NULL OR decided_by_user_id <> requested_by_user_id)
+);
+CREATE INDEX IF NOT EXISTS client_money_entries_matter_idx ON client_money_entries (matter_id, bank_account_id, status);
+CREATE INDEX IF NOT EXISTS client_money_entries_account_idx ON client_money_entries (bank_account_id, entry_date);
+CREATE INDEX IF NOT EXISTS client_money_entries_pending_idx ON client_money_entries (tenant_id) WHERE status = 'PENDING_APPROVAL';
+
+CREATE TABLE IF NOT EXISTS client_money_reconciliations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  bank_account_id uuid NOT NULL REFERENCES client_bank_accounts(id),
+  period_end date NOT NULL,
+  statement_balance_minor bigint NOT NULL,
+  ledger_balance_minor bigint NOT NULL,
+  difference_minor bigint NOT NULL,
+  explanation text,
+  matter_balances jsonb NOT NULL DEFAULT '[]'::jsonb,
+  reconciled_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (difference_minor = statement_balance_minor - ledger_balance_minor),
+  CHECK (difference_minor = 0 OR char_length(coalesce(explanation, '')) >= 10)
+);
+CREATE INDEX IF NOT EXISTS client_money_recs_account_idx ON client_money_reconciliations (bank_account_id, period_end DESC);
+
+-- Entries are history. The only change ever allowed is a pending payout being
+-- approved or rejected (and its bank reference filled in when it is paid).
+CREATE OR REPLACE FUNCTION client_money_entry_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+DECLARE
+  bal bigint;
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    IF OLD.status <> 'PENDING_APPROVAL' OR NEW.status NOT IN ('POSTED','REJECTED') THEN
+      RAISE EXCEPTION 'CLIENT_MONEY_IMMUTABLE: a % entry cannot change', OLD.status USING ERRCODE = 'check_violation';
+    END IF;
+    IF (NEW.tenant_id, NEW.matter_id, NEW.bank_account_id, NEW.entry_type, NEW.direction, NEW.amount_minor,
+        NEW.currency, NEW.entry_date, NEW.counterparty, NEW.purpose, NEW.fee_entry_id,
+        NEW.evidence_document_version_id, NEW.reversal_of_id, NEW.requested_by_user_id, NEW.created_at,
+        NEW.share_with_client)
+       IS DISTINCT FROM
+       (OLD.tenant_id, OLD.matter_id, OLD.bank_account_id, OLD.entry_type, OLD.direction, OLD.amount_minor,
+        OLD.currency, OLD.entry_date, OLD.counterparty, OLD.purpose, OLD.fee_entry_id,
+        OLD.evidence_document_version_id, OLD.reversal_of_id, OLD.requested_by_user_id, OLD.created_at,
+        OLD.share_with_client) THEN
+      RAISE EXCEPTION 'CLIENT_MONEY_IMMUTABLE: only the decision can be recorded' USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.decided_by_user_id IS NULL OR NEW.decided_at IS NULL THEN
+      RAISE EXCEPTION 'CLIENT_MONEY_DECISION_INCOMPLETE' USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+
+  IF NEW.status = 'POSTED' AND NEW.direction = 'OUT' THEN
+    -- Serialise postings per matter and account so two payouts cannot both pass.
+    PERFORM pg_advisory_xact_lock(hashtextextended(NEW.matter_id::text || ':' || NEW.bank_account_id::text, 7177));
+    SELECT coalesce(sum(CASE WHEN direction = 'IN' THEN amount_minor ELSE -amount_minor END), 0)
+      INTO bal
+      FROM client_money_entries
+     WHERE matter_id = NEW.matter_id AND bank_account_id = NEW.bank_account_id
+       AND status = 'POSTED' AND id <> NEW.id;
+    IF bal - NEW.amount_minor < 0 THEN
+      RAISE EXCEPTION 'CLIENT_MONEY_OVERDRAWN: balance % is less than %', bal, NEW.amount_minor USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+
+DROP TRIGGER IF EXISTS client_money_entry_guard_trg ON client_money_entries;
+CREATE TRIGGER client_money_entry_guard_trg
+  BEFORE INSERT OR UPDATE ON client_money_entries
+  FOR EACH ROW EXECUTE FUNCTION client_money_entry_guard();
+
+ALTER TABLE client_bank_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE client_bank_accounts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS client_bank_accounts_tenant ON client_bank_accounts;
+CREATE POLICY client_bank_accounts_tenant ON client_bank_accounts
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+ALTER TABLE client_money_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE client_money_entries FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS client_money_entries_workspace ON client_money_entries;
+CREATE POLICY client_money_entries_workspace ON client_money_entries
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+-- The client sees every posted movement on their own matter (their statement
+-- must add up); share_with_client only controls the timeline announcement.
+DROP POLICY IF EXISTS client_money_entries_portal ON client_money_entries;
+CREATE POLICY client_money_entries_portal ON client_money_entries
+  FOR SELECT USING (
+    status = 'POSTED'
+    AND can_portal_view_item(matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT'])
+  );
+
+ALTER TABLE client_money_reconciliations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE client_money_reconciliations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS client_money_recs_tenant ON client_money_reconciliations;
+CREATE POLICY client_money_recs_tenant ON client_money_reconciliations
   FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
   WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
 `;

@@ -208,6 +208,42 @@ export class PortalService {
             LIMIT 100`,
           [matterId],
         );
+        // Money the firm holds for this client: posted movements only, never
+        // internal approval notes or who approved what.
+        const moneyRes = await client.query<{
+          id: string;
+          entry_date: string;
+          entry_type: string;
+          direction: 'IN' | 'OUT';
+          amount_minor: string;
+          currency: string;
+          counterparty: string;
+          purpose: string;
+        }>(
+          `SELECT id, to_char(entry_date, 'YYYY-MM-DD') AS entry_date, entry_type, direction, amount_minor, currency,
+                  counterparty, purpose
+             FROM client_money_entries
+            WHERE matter_id = $1 AND status = 'POSTED'
+            ORDER BY entry_date, created_at`,
+          [matterId],
+        );
+        const heldByCurrency = new Map<string, number>();
+        const clientMoney = moneyRes.rows.map((r) => {
+          const amount = Number(r.amount_minor);
+          const running = (heldByCurrency.get(r.currency) ?? 0) + (r.direction === 'IN' ? amount : -amount);
+          heldByCurrency.set(r.currency, running);
+          return {
+            id: r.id,
+            entryDate: r.entry_date,
+            entryType: r.entry_type,
+            direction: r.direction,
+            amountMinor: amount,
+            currency: r.currency,
+            counterparty: r.counterparty,
+            purpose: r.purpose,
+            balanceAfterMinor: running,
+          };
+        });
         const dropsRes = await client.query(
           `SELECT id, title, file_name, purpose, sha256_hex, status, created_at, reviewed_at
            FROM portal_intake_drops
@@ -299,6 +335,10 @@ export class PortalService {
           timeline: timelineRes.rows,
           myIntakeSubmissions: dropsRes.rows,
           courtDates: courtRes.rows,
+          clientMoney: {
+            entries: clientMoney.reverse(),
+            held: [...heldByCurrency].map(([currency, balanceMinor]) => ({ currency, balanceMinor })),
+          },
         };
       },
     );

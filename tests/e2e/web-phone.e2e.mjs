@@ -389,6 +389,62 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await noOverflow('court rules');
   }
 
+  // ---------- client money ----------
+  {
+    await page.goto(`${matterUrl}?tab=money`);
+    await page.getByRole('heading', { name: 'Money held for this client' }).waitFor();
+    check('client money tab asks for a client account first', (await page.getByText('no client bank account set up yet').count()) === 1);
+    await page.goto(`${WEB}/workspace/client-money`);
+    await page.getByRole('heading', { level: 1, name: 'Client money' }).waitFor();
+    await openDetails('Add a client bank account');
+    await page.getByLabel('Bank', { exact: true }).fill('GTBank');
+    await page.getByLabel(/Last 4 digits/).fill('4821');
+    await page.getByRole('button', { name: 'Add client account' }).click();
+    await page.locator('.flash', { hasText: 'Client account added' }).waitFor();
+    check('client bank account added', (await page.locator('.list .title', { hasText: 'GTBank ••4821' }).count()) === 1);
+
+    await page.goto(`${matterUrl}?tab=money`);
+    await openDetails('Record money received');
+    await page.getByLabel('Amount (NGN)', { exact: true }).fill('45,000,000');
+    await page.getByLabel('Received from', { exact: true }).fill('Chinedu Eze');
+    await page.getByLabel('Bank reference (optional)', { exact: true }).first().fill('GTB-TRF-0091');
+    await page.getByLabel('What it is for', { exact: true }).fill('10% deposit on 14 Bourdillon Road');
+    await shot('11f-client-money-receipt');
+    await noOverflow('client money receipt form');
+    await page.getByRole('button', { name: 'Record money received' }).click();
+    await page.locator('.flash', { hasText: 'now has' }).waitFor();
+    const bal = page.locator('[data-testid="cm-balance"]').first();
+    check('receipt shows in the matter balance', /45,000,000/.test(await bal.innerText()), await bal.innerText());
+
+    await openDetails('Pay money out');
+    await page.getByLabel(/^Amount \(NGN\)/).last().fill('50,000,000');
+    await page.getByLabel('Paid to', { exact: true }).fill('Ikoyi Holdings Ltd');
+    await page.getByLabel('What it is for', { exact: true }).last().fill('Balance of purchase price');
+    await page.getByRole('button', { name: 'Ask for approval' }).click();
+    await page.locator('.notice-error', { hasText: 'available' }).waitFor();
+    check('cannot pay out more than the client holds', true);
+    await page.getByLabel(/^Amount \(NGN\)/).last().fill('40,000,000');
+    await page.getByRole('button', { name: 'Ask for approval' }).click();
+    await page.locator('.flash', { hasText: 'Sent for approval' }).waitFor();
+    await page.getByRole('heading', { name: 'Waiting for approval' }).waitFor();
+    check('requester cannot approve their own payout', (await page.getByText('Waiting for someone else to approve your request').count()) === 1);
+    await shot('11g-client-money-matter');
+    await noOverflow('client money matter');
+
+    await page.goto(`${WEB}/workspace/client-money`);
+    await page.getByRole('heading', { level: 1, name: 'Client money' }).waitFor();
+    check('firm total shows client money held', /45,000,000/.test(await page.locator('[data-testid="cm-firm-total"]').first().innerText()));
+    await openDetails('Reconcile Client Account');
+    await page.getByLabel(/Closing balance on the statement/).fill('44,999,950');
+    await page.locator('[data-testid="rec-preview"]', { hasText: 'Difference' }).waitFor();
+    await page.getByLabel('Explain the difference', { exact: true }).fill('Bank charge of NGN 50 to recover from the office account');
+    await page.getByRole('button', { name: 'Sign off this reconciliation' }).click();
+    await page.locator('.flash', { hasText: 'Reconciled to' }).waitFor();
+    check('reconciliation signed off with an explained difference', true);
+    await shot('11h-client-money-firm');
+    await noOverflow('client money firm page');
+  }
+
   // ---------- add a client party with portal access ----------
   await page.goto(`${matterUrl}?tab=people`);
   await openDetails('Add a party');

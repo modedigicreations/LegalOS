@@ -91,6 +91,10 @@ export const PermissionSchema = z.enum([
   'contract_template:manage',
   'contract:approve',
   'court_rules:confirm',
+  'client_money:read',
+  'client_money:record',
+  'client_money:approve',
+  'client_money:reconcile',
 ]);
 export type Permission = z.infer<typeof PermissionSchema>;
 
@@ -121,6 +125,10 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'contract_template:manage',
     'contract:approve',
     'court_rules:confirm',
+    'client_money:read',
+    'client_money:record',
+    'client_money:approve',
+    'client_money:reconcile',
   ],
   LAWYER: [
     'matter:create',
@@ -142,6 +150,8 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'fee:read',
     'contract_template:manage',
     'contract:approve',
+    'client_money:read',
+    'client_money:record',
   ],
   PARALEGAL: [
     'matter:read',
@@ -151,6 +161,8 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'task:manage',
     'obligation:manage',
     'fee:record',
+    'client_money:read',
+    'client_money:record',
   ],
   COMPLIANCE_OFFICER: [
     'matter:create',
@@ -165,6 +177,7 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'audit:read',
     'audit:verify',
     'fee:record',
+    'client_money:read',
   ],
   FINANCE: [
     'matter:read',
@@ -174,6 +187,9 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'audit:read',
     'fee:read',
     'fee:manage',
+    'client_money:read',
+    'client_money:record',
+    'client_money:reconcile',
   ],
 };
 
@@ -184,6 +200,7 @@ export const STEP_UP_MFA_PERMISSIONS = new Set<Permission>([
   'ethical_wall:manage',
   'party_visibility:grant',
   'tenant:manage_security',
+  'client_money:approve',
 ]);
 
 export function hasStaffPermission(role: StaffRole, perm: Permission): boolean {
@@ -873,3 +890,4 @@ export interface ProposedContractKeyTerms {
 }
 
 export * from './court.js';
+export * from './client-money.js';

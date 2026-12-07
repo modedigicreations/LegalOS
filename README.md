@@ -249,6 +249,40 @@ Open a compliance or contracts matter and choose **Company secretarial**. Add th
 - If sharing is on, the client sees each filing's title, due date and whether it has been filed. They never see notes, CAC references or the registers.
 - You need `matter:update` and `obligation:manage` to make changes. Anyone with `matter:read` can view.
 
+
+## Client updates and WhatsApp
+
+Every matter has a **Client updates** tab. An update is a short message to the people on the matter. You choose who gets it: the client, buyer, seller, agent, surveyor or external counsel. The other side's counsel and regulators are never offered.
+- Every update appears under **Updates from your lawyer** in the recipient's portal.
+- People who have agreed to WhatsApp also get it there. The WhatsApp message carries the firm's name, the matter reference, a link back to the portal and a warning about payment scams.
+- A matter can send at most 20 manual updates a day.
+- Updates are never edited or deleted.
+
+**Consent.** Nothing goes to WhatsApp until the person agrees.
+- Staff can record agreement, with the number and a note of how they agreed (for example "signed engagement letter, 3 Dec").
+- Clients can turn WhatsApp on or off themselves in the portal.
+- If a client turns it off, only they can turn it back on. The database enforces this.
+- Messages already queued for someone who opts out, changes number, or is no longer in the audience are not sent.
+- Numbers like 0803 123 4567 are stored as +2348031234567.
+
+**Automatic updates.** These are off by default and switched on per matter. When on, the client is told about:
+- court dates set or cancelled, and court outcomes;
+- fee notes issued and payments received. These messages never carry bank details: the client is sent to the portal to pay.
+- property completion steps done;
+- CAC filings made.
+
+Only events the client can already see in the portal are sent.
+
+**Delivery.** A background sender delivers WhatsApp messages and retries failures up to five times. The tab shows each person's delivery status. If WhatsApp isn't configured, updates still reach the portal and the tab says so.
+
+**Setting up WhatsApp (Termii).**
+1. WhatsApp only lets a business start a conversation with an approved template. Create a utility template in Termii with the placeholders `firm`, `reference`, `message` and `link`.
+2. Once it is approved, set `TERMII_API_KEY`, `TERMII_WHATSAPP_TEMPLATE_ID` and `TERMII_WHATSAPP_DEVICE_ID` (from the Manage Device page).
+3. Check Termii's current docs before going live. The field names for the template endpoint have differed between their documentation pages.
+4. Without the template settings, `TERMII_API_KEY` and `TERMII_SENDER_ID` send plain WhatsApp text. WhatsApp may not deliver that outside a conversation the client started.
+
+Replies are not read by LegalOS. The message tells clients to use the portal or call the firm.
+
 ## Password reset
 
 `/forgot-password` emails a single-use link valid for 30 minutes (only its
@@ -279,7 +313,8 @@ API mounted at `/data`:
 | `RESEND_API_KEY`, `EMAIL_FROM` | Resend API key and a sender on a domain verified in Resend, e.g. `LegalOS <noreply@yourdomain>`. Needed for password-reset emails, emailed announcements and email reminders. |
 | `EMAIL_REPLY_TO` | optional reply-to address |
 | `LEGALOS_PUBLIC_URL` | the web app's public URL, used for links in emails (falls back to the first `CORS_ORIGINS` entry) |
-| `TERMII_*`, `NOTIFY_EMAIL_WEBHOOK_*` | optional; SMS, or an email webhook when Resend isn't set |
+| `TERMII_*`, `NOTIFY_EMAIL_WEBHOOK_*` | optional; SMS and WhatsApp (`TERMII_WHATSAPP_TEMPLATE_ID` + `TERMII_WHATSAPP_DEVICE_ID` for client updates), or an email webhook when Resend isn't set |
+| `CLIENT_UPDATE_SWEEP_INTERVAL_MS` | optional; how often queued WhatsApp updates are sent (default 30000; 0 turns it off) |
 
 Web service: `LEGALOS_API_URL=http://${{@legalos/api.RAILWAY_PRIVATE_DOMAIN}}:4200`,
 `LEGALOS_WEB_FORWARD_CLIENT_IP=true`, and once a custom domain is attached

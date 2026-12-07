@@ -12,7 +12,8 @@ import { generateTotpCode } from '../../packages/crypto/dist/index.js';
 import { createPgPool } from '../../packages/db/dist/index.js';
 
 const DAY = 86_400_000;
-const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+// Lagos calendar date (UTC+1), matching how the API counts days.
+const isoDay = (ms) => new Date(ms + 3600_000).toISOString().slice(0, 10);
 
 function getFreePort() {
   return new Promise((resolve, reject) => {

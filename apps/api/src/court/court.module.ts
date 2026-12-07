@@ -54,6 +54,7 @@ import {
   formatLagosDate,
   scheduleObligationReminders,
 } from '../obligations/reminder-schedule.js';
+import { queueAutomaticUpdate } from '../client-updates/client-updates.module.js';
 
 /**
  * Court diary: cases on a matter, the chain of court dates, and litigation
@@ -561,6 +562,13 @@ export class CourtService {
           vis.roles,
         ],
       );
+      await queueAutomaticUpdate(client, {
+        tenantId: actor.tenantId,
+        matterId: matter.id,
+        kind: 'COURT_DATE_SET',
+        body: `Court date: ${prettyDate(h.date)}${h.time ? ` at ${h.time}` : ''} for ${purposeLabel.toLowerCase()} (${c.suit_number}).`,
+        audienceRoles: vis.roles,
+      });
     }
     await this.audit.appendEvent(client, {
       tenantId: actor.tenantId,
@@ -620,6 +628,13 @@ export class CourtService {
          VALUES ($1,$2,'COURT_DATE_VACATED',$3,$4,$5,$6)`,
         [actor.tenantId, matterId, `The court date of ${prettyDate(h.hearing_date)} will not go ahead.`, 'Your legal team', vis.scope, vis.roles],
       );
+      await queueAutomaticUpdate(client, {
+        tenantId: actor.tenantId,
+        matterId,
+        kind: 'COURT_DATE_VACATED',
+        body: `The court date of ${prettyDate(h.hearing_date)} will not go ahead. We will tell you the new date.`,
+        audienceRoles: vis.roles,
+      });
       await this.audit.appendEvent(client, {
         tenantId: actor.tenantId,
         matterId,
@@ -757,6 +772,13 @@ export class CourtService {
          VALUES ($1,$2,'COURT_OUTCOME',$3,$4,$5,$6)`,
         [actor.tenantId, matterId, (input.clientSummary || autoSummary).slice(0, 600), 'Your legal team', vis.scope, vis.roles],
       );
+      await queueAutomaticUpdate(client, {
+        tenantId: actor.tenantId,
+        matterId,
+        kind: 'COURT_OUTCOME',
+        body: (input.clientSummary || autoSummary).slice(0, 600),
+        audienceRoles: vis.roles,
+      });
       await this.audit.appendEvent(client, {
         tenantId: actor.tenantId,
         matterId,

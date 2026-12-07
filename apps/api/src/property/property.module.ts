@@ -42,8 +42,10 @@ import {
   assertEligibleResponsible,
   cancelPendingReminders,
   scheduleObligationReminders,
+  formatLagosDate,
 } from '../obligations/reminder-schedule.js';
 import { lagosToday } from '../court/court.module.js';
+import { queueAutomaticUpdate } from '../client-updates/client-updates.module.js';
 
 /**
  * Property completion tracker: where each conveyance stands between accepted
@@ -340,6 +342,20 @@ export class PropertyCompletionService {
           await client.query('UPDATE property_completion_steps SET deadline_obligation_id = NULL WHERE matter_id = $1 AND step_code = $2', [matterId, code]);
         }
         if (rule && trigger?.rows[0]) await this.setDeadline(client, actor, m, code, trigger.rows[0].done_on);
+      }
+
+      if (input.status === 'DONE' && before.rows[0]?.status !== 'DONE') {
+        const st = await this.settings(client, matterId);
+        if (st.shareWithClient) {
+          const label = COMPLETION_STEPS.find((x) => x.code === code)!.clientLabel;
+          await queueAutomaticUpdate(client, {
+            tenantId: actor.tenantId,
+            matterId,
+            kind: 'COMPLETION_STEP',
+            body: `Progress on your property: ${label} (${formatLagosDate(new Date(`${input.doneOn}T12:00:00+01:00`))}).`,
+            audienceRoles: st.visibleToPartyRoles,
+          });
+        }
       }
 
       // Starting (or stopping) the clock on the next step.

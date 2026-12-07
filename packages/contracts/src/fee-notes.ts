@@ -164,3 +164,54 @@ export const RecordFeeNotePaymentSchema = z.object({
 export const ReversePaymentSchema = z.object({ reason: z.string().trim().min(5).max(500) });
 export const CancelFeeNoteSchema = z.object({ reason: z.string().trim().min(5).max(500) });
 export const PaystackVerifySchema = z.object({ reference: z.string().regex(/^LOS-[A-Za-z0-9-]{8,60}$/) });
+
+// ----------------------------------------------------------------------------
+// Bank transfer: where clients pay, and clients telling the firm they have paid
+// ----------------------------------------------------------------------------
+
+/** One of the firm's office (not client) bank accounts, printed on fee notes. */
+export const OfficeBankAccountSchema = z
+  .object({
+    id: z.string().trim().regex(/^[a-z0-9-]{1,40}$/),
+    bankName: z.string().trim().min(2).max(80),
+    accountName: z.string().trim().min(2).max(120),
+    accountNumber: z
+      .string()
+      .trim()
+      .transform((v) => v.replace(/\s+/g, '').toUpperCase())
+      .pipe(z.string().regex(/^[A-Z0-9]{6,34}$/, 'Account number: digits and letters only.')),
+    currency: z.string().trim().regex(/^[A-Z]{3}$/).default('NGN'),
+  })
+  .refine((a) => a.currency !== 'NGN' || /^\d{10}$/.test(a.accountNumber), {
+    message: 'A naira account number (NUBAN) has 10 digits.',
+    path: ['accountNumber'],
+  });
+export type OfficeBankAccount = z.infer<typeof OfficeBankAccountSchema>;
+
+export const OfficeBankAccountsSchema = z.object({
+  accounts: z.array(OfficeBankAccountSchema).max(4),
+});
+
+export const PaymentNoticeStatusSchema = z.enum(['PENDING', 'CONFIRMED', 'REJECTED']);
+export type PaymentNoticeStatus = z.infer<typeof PaymentNoticeStatusSchema>;
+export const PAYMENT_NOTICE_STATUS_LABELS: Record<PaymentNoticeStatus, string> = {
+  PENDING: 'Waiting for the firm to confirm',
+  CONFIRMED: 'Confirmed',
+  REJECTED: 'Not found',
+};
+
+/** A client telling the firm "I have paid this fee note by bank transfer". */
+export const SubmitPaymentNoticeSchema = z.object({
+  amountMinor: AmountSchema,
+  paidOn: IsoDateSchema,
+  payerName: z.string().trim().min(2).max(200),
+  bankReference: z.string().trim().max(120).optional(),
+  intakeDropId: z.string().uuid().optional(),
+});
+
+export const ConfirmPaymentNoticeSchema = z.object({
+  amountMinor: AmountSchema,
+  receivedOn: IsoDateSchema,
+  reference: z.string().trim().min(2).max(120),
+});
+export const RejectPaymentNoticeSchema = z.object({ reason: z.string().trim().min(5).max(500) });

@@ -268,7 +268,7 @@ export default function PortalMatter() {
       </div>
 
       {data.courtDates?.length ? <CourtDates dates={data.courtDates} /> : null}
-      <PortalFeeNotes matterId={matterId} />
+      <PortalFeeNotes matterId={matterId} canUpload={data.canSubmitQuarantinedIntake} />
       {data.clientMoney?.entries.length ? <MoneyHeld money={data.clientMoney} /> : null}
 
       {data.milestones.length ? (

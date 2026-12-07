@@ -24,7 +24,12 @@ import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import {
   CancelFeeNoteSchema,
+  ConfirmPaymentNoticeSchema,
   CreateFeeNoteSchema,
+  OfficeBankAccountsSchema,
+  RejectPaymentNoticeSchema,
+  SubmitPaymentNoticeSchema,
+  type OfficeBankAccount,
   FeeNoteSettingsSchema,
   NIGERIA_VAT_RATE_BP,
   PaystackKeySchema,
@@ -93,6 +98,8 @@ interface SettingsRow {
   scales: ScaleFee[];
   paystack_secret_enc: string | null;
   paystack_key_hint: string | null;
+  bank_accounts: OfficeBankAccount[];
+  bank_accounts_changed_at: Date | null;
 }
 
 const DEFAULT_SETTINGS: SettingsRow = {
@@ -108,12 +115,14 @@ const DEFAULT_SETTINGS: SettingsRow = {
   scales: [],
   paystack_secret_enc: null,
   paystack_key_hint: null,
+  bank_accounts: [],
+  bank_accounts_changed_at: null,
 };
 
 async function loadSettings(client: PoolClient, lock = false): Promise<SettingsRow> {
   const res = await client.query<SettingsRow>(
     `SELECT prefix, seq_year, next_seq, vat_registered, vat_rate_bp, tin, wht_rate_bp, default_due_days,
-            payment_instructions, scales, paystack_secret_enc, paystack_key_hint
+            payment_instructions, scales, paystack_secret_enc, paystack_key_hint, bank_accounts, bank_accounts_changed_at
        FROM fee_note_settings ${lock ? 'FOR UPDATE' : ''}`,
   );
   return res.rows[0] ?? DEFAULT_SETTINGS;
@@ -181,12 +190,52 @@ export function noteView(n: FeeNoteRow, today = lagosToday()) {
     firmName: n.firm_name,
     firmTin: n.firm_tin,
     paymentInstructions: n.payment_instructions,
+    payTo: n.pay_to ?? [],
     notes: n.notes,
     shareWithClient: n.share_with_client,
     createdAt: n.created_at,
     paidAt: n.paid_at,
     cancelledReason: n.cancelled_reason,
     cancelledAt: n.cancelled_at,
+  };
+}
+
+const maskAccount = (a: OfficeBankAccount) => `${a.bankName} ••${a.accountNumber.slice(-4)} (${a.currency})`;
+
+interface NoticeRow {
+  id: string;
+  matter_id: string;
+  fee_note_id: string;
+  amount_minor: string;
+  paid_on: string;
+  payer_name: string;
+  bank_reference: string | null;
+  intake_drop_id: string | null;
+  status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+  decision_note: string | null;
+  decided_at: Date | null;
+  created_at: Date;
+  submitted_by_name?: string;
+}
+
+const NOTICE_COLUMNS = `x.id, x.matter_id, x.fee_note_id, x.amount_minor, to_char(x.paid_on, 'YYYY-MM-DD') AS paid_on, x.payer_name,
+  x.bank_reference, x.intake_drop_id, x.status, x.decision_note, x.decided_at, x.created_at`;
+
+function noticeView(x: NoticeRow) {
+  return {
+    id: x.id,
+    matterId: x.matter_id,
+    feeNoteId: x.fee_note_id,
+    amountMinor: Number(x.amount_minor),
+    paidOn: x.paid_on,
+    payerName: x.payer_name,
+    bankReference: x.bank_reference,
+    hasProof: Boolean(x.intake_drop_id),
+    status: x.status,
+    decisionNote: x.decision_note,
+    decidedAt: x.decided_at,
+    createdAt: x.created_at,
+    submittedByName: x.submitted_by_name,
   };
 }
 
@@ -268,6 +317,8 @@ export class FeeNotesService {
         defaultDueDays: s.default_due_days,
         paymentInstructions: s.payment_instructions,
         scales: s.scales,
+        bankAccounts: s.bank_accounts,
+        bankAccountsChangedAt: s.bank_accounts_changed_at,
         paystack: { configured: Boolean(s.paystack_secret_enc), keyHint: s.paystack_key_hint },
       };
     });
@@ -316,6 +367,40 @@ export class FeeNotesService {
         },
       });
       return { saved: true };
+    });
+  }
+
+  /**
+   * Where clients pay. Changing it is a security action (fresh MFA, audited)
+   * because a swapped account number is the classic way fee payments are stolen.
+   */
+  async setBankAccounts(actor: WorkspaceClaims, raw: unknown) {
+    const input = parseOrThrow(OfficeBankAccountsSchema, raw);
+    const ids = new Set(input.accounts.map((a) => a.id));
+    const numbers = new Set(input.accounts.map((a) => a.accountNumber));
+    if (ids.size !== input.accounts.length || numbers.size !== input.accounts.length) {
+      throw new BadRequestException('accounts: each account must be listed once.');
+    }
+    return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
+      await client.query(`INSERT INTO fee_note_settings (tenant_id) VALUES ($1) ON CONFLICT (tenant_id) DO NOTHING`, [
+        actor.tenantId,
+      ]);
+      const before = await loadSettings(client, true);
+      await client.query(
+        `UPDATE fee_note_settings SET bank_accounts = $1::jsonb, bank_accounts_changed_at = now(),
+                updated_by_user_id = $2, updated_at = now()`,
+        [JSON.stringify(input.accounts), actor.sub],
+      );
+      await this.audit.appendEvent(client, {
+        tenantId: actor.tenantId,
+        actorUserId: actor.sub,
+        actorMode: 'WORKSPACE',
+        action: 'FEE_NOTE_BANK_ACCOUNTS_CHANGED',
+        entityType: 'fee_note_settings',
+        entityId: actor.tenantId,
+        payload: { before: before.bank_accounts.map(maskAccount), after: input.accounts.map(maskAccount) },
+      });
+      return { saved: true, accounts: input.accounts };
     });
   }
 
@@ -400,7 +485,25 @@ export class FeeNotesService {
         b.whtAwaited += n.whtOutstandingMinor;
         buckets.set(n.currency, b);
       }
-      return { today, notes, aged: [...buckets.values()] };
+      const pending = await client.query<NoticeRow & { number: string; reference_code: string }>(
+        `SELECT ${NOTICE_COLUMNS}, n.number, m.reference_code, u.full_name AS submitted_by_name
+           FROM fee_note_payment_notices x
+           JOIN fee_notes n ON n.id = x.fee_note_id
+           JOIN matters m ON m.id = x.matter_id
+           LEFT JOIN users u ON u.id = x.submitted_by_user_id
+          WHERE x.status = 'PENDING' ORDER BY x.created_at LIMIT 200`,
+      );
+      return {
+        today,
+        notes,
+        aged: [...buckets.values()],
+        paymentsToConfirm: pending.rows.map((x) => ({
+          ...noticeView(x),
+          number: x.number,
+          referenceCode: x.reference_code,
+          currency: notes.find((n) => n.id === x.fee_note_id)?.currency ?? 'NGN',
+        })),
+      };
     });
   }
 
@@ -443,7 +546,16 @@ export class FeeNotesService {
           whtRateBp: s.wht_rate_bp,
           defaultDueDays: s.default_due_days,
           paystackConfigured: Boolean(s.paystack_secret_enc),
+          bankAccountsForCurrency: s.bank_accounts.filter((a) => a.currency === matter.currency).length,
         },
+        notices: (
+          await client.query<NoticeRow>(
+            `SELECT ${NOTICE_COLUMNS}, u.full_name AS submitted_by_name
+               FROM fee_note_payment_notices x LEFT JOIN users u ON u.id = x.submitted_by_user_id
+              WHERE x.matter_id = $1 ORDER BY x.created_at DESC LIMIT 200`,
+            [matterId],
+          )
+        ).rows.map(noticeView),
         suggestedBillTo: client_.rows[0] ? { name: client_.rows[0].full_name, email: client_.rows[0].email } : null,
         notes: notes.rows.map((n) => noteView(n)),
         unbilled: entries.map((e) => ({
@@ -520,8 +632,8 @@ export class FeeNotesService {
       const ins = await client.query<{ id: string }>(
         `INSERT INTO fee_notes (tenant_id, matter_id, number, bill_to_name, bill_to_address, bill_to_email, bill_to_type,
            issue_date, due_date, currency, fees_minor, disbursements_minor, vat_rate_bp, vat_minor, wht_rate_bp, wht_minor,
-           total_minor, firm_name, firm_tin, payment_instructions, notes, share_with_client, issued_by_user_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9::date,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23) RETURNING id`,
+           total_minor, firm_name, firm_tin, payment_instructions, notes, share_with_client, issued_by_user_id, pay_to)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9::date,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb) RETURNING id`,
         [
           actor.tenantId,
           matterId,
@@ -546,6 +658,7 @@ export class FeeNotesService {
           input.notes || null,
           input.shareWithClient,
           actor.sub,
+          JSON.stringify(s.bank_accounts.filter((a) => a.currency === matter.currency)),
         ],
       );
       const noteId = ins.rows[0]!.id;
@@ -692,6 +805,90 @@ export class FeeNotesService {
     });
   }
 
+  private async lockNotice(client: PoolClient, noteId: string, noticeId: string) {
+    const res = await client.query<NoticeRow>(
+      `SELECT ${NOTICE_COLUMNS} FROM fee_note_payment_notices x WHERE x.id = $1 AND x.fee_note_id = $2 FOR UPDATE`,
+      [noticeId, noteId],
+    );
+    const x = res.rows[0];
+    if (!x) throw new NotFoundException('Payment notice not found.');
+    if (x.status !== 'PENDING') throw new ConflictException('That payment notice has already been dealt with.');
+    return x;
+  }
+
+  /** The firm found the client's transfer on its bank statement: record it on the fee note. */
+  async confirmNotice(actor: WorkspaceClaims, matterId: string, noteId: string, noticeId: string, raw: unknown) {
+    const input = parseOrThrow(ConfirmPaymentNoticeSchema, raw);
+    if (input.receivedOn > lagosToday()) throw new BadRequestException('receivedOn: cannot be in the future.');
+    return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
+      await loadMatter(client, matterId);
+      const note = await lockFeeNote(client, matterId, noteId);
+      const notice = await this.lockNotice(client, noteId, noticeId);
+      if (input.receivedOn < note.issue_date) throw new BadRequestException('receivedOn: before the fee note was issued.');
+      const r = await applyFeeNotePayment(client, note, {
+        method: 'BANK_TRANSFER',
+        amountMinor: input.amountMinor,
+        receivedOn: input.receivedOn,
+        reference: input.reference,
+        recordedByUserId: actor.sub,
+        evidenceDocumentVersionId: null,
+      });
+      await client.query(
+        `UPDATE fee_note_payment_notices SET status = 'CONFIRMED', payment_id = $1, decided_by_user_id = $2, decided_at = now()
+          WHERE id = $3`,
+        [r.paymentId, actor.sub, notice.id],
+      );
+      await this.audit.appendEvent(client, {
+        tenantId: actor.tenantId,
+        matterId,
+        actorUserId: actor.sub,
+        actorMode: 'WORKSPACE',
+        action: 'FEE_NOTE_PAYMENT_NOTICE_CONFIRMED',
+        entityType: 'fee_note',
+        entityId: noteId,
+        payload: { noticeId, paymentId: r.paymentId, amountMinor: input.amountMinor, clientSaid: Number(notice.amount_minor) },
+      });
+      if (note.share_with_client) {
+        await client.query(
+          `INSERT INTO timeline_events (tenant_id, matter_id, event_type, summary, actor_label, visibility_scope, visible_to_party_roles)
+           VALUES ($1,$2,'FEE_NOTE_PAYMENT_RECEIVED',$3,'Your legal team','SELECTED_PARTY_ROLES',ARRAY['CLIENT'])`,
+          [
+            actor.tenantId,
+            matterId,
+            `Payment of ${formatMinor(input.amountMinor, note.currency)} received for fee note ${note.number}.`,
+          ],
+        );
+      }
+      return r;
+    });
+  }
+
+  /** The firm could not find the transfer; the client sees the reason. */
+  async rejectNotice(actor: WorkspaceClaims, matterId: string, noteId: string, noticeId: string, raw: unknown) {
+    const input = parseOrThrow(RejectPaymentNoticeSchema, raw);
+    return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
+      await loadMatter(client, matterId);
+      await lockFeeNote(client, matterId, noteId);
+      const notice = await this.lockNotice(client, noteId, noticeId);
+      await client.query(
+        `UPDATE fee_note_payment_notices SET status = 'REJECTED', decision_note = $1, decided_by_user_id = $2, decided_at = now()
+          WHERE id = $3`,
+        [input.reason, actor.sub, notice.id],
+      );
+      await this.audit.appendEvent(client, {
+        tenantId: actor.tenantId,
+        matterId,
+        actorUserId: actor.sub,
+        actorMode: 'WORKSPACE',
+        action: 'FEE_NOTE_PAYMENT_NOTICE_REJECTED',
+        entityType: 'fee_note',
+        entityId: noteId,
+        payload: { noticeId, reason: input.reason },
+      });
+      return { id: notice.id, status: 'REJECTED' as const };
+    });
+  }
+
   async reversePayment(actor: WorkspaceClaims, matterId: string, noteId: string, paymentId: string, raw: unknown) {
     const input = parseOrThrow(ReversePaymentSchema, raw);
     return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
@@ -811,14 +1008,79 @@ export class FeeNotesService {
       const s = await loadSettings(client);
       return Boolean(s.paystack_secret_enc);
     });
-    return {
-      onlinePayment: online,
-      notes,
-    };
+    const notices = await withPortalContext(this.db.pool, { userId: portal.sub }, async (client) => {
+      const res = await client.query<NoticeRow>(
+        `SELECT ${NOTICE_COLUMNS} FROM fee_note_payment_notices x WHERE x.matter_id = $1 ORDER BY x.created_at DESC`,
+        [matterId],
+      );
+      return res.rows.map(noticeView);
+    });
+    return { onlinePayment: online, notes, notices };
   }
 
   async portalDocument(portal: PortalClaims, matterId: string, noteId: string) {
     return withPortalContext(this.db.pool, { userId: portal.sub }, (client) => this.noteDocument(client, matterId, noteId, false));
+  }
+
+  /** The client says they have paid by bank transfer. Nothing is recorded until the firm confirms it. */
+  async portalNotice(portal: PortalClaims, matterId: string, noteId: string, raw: unknown) {
+    const input = parseOrThrow(SubmitPaymentNoticeSchema, raw);
+    if (input.paidOn > lagosToday()) throw new BadRequestException('paidOn: cannot be in the future.');
+    return withPortalContext(this.db.pool, { userId: portal.sub }, async (client) => {
+      const res = await client.query<FeeNoteRow>(
+        `SELECT ${FEE_NOTE_COLUMNS} FROM fee_notes n WHERE n.id = $1 AND n.matter_id = $2`,
+        [noteId, matterId],
+      );
+      const note = res.rows[0];
+      if (!note) throw new NotFoundException('Fee note not found.');
+      if (note.status === 'PAID' || note.status === 'CANCELLED') throw new ConflictException('This fee note has nothing left to pay.');
+      if (input.paidOn < note.issue_date) throw new BadRequestException('paidOn: before the fee note was issued.');
+      const pos = notePosition(note);
+      if (input.amountMinor > pos.cashOutstandingMinor) {
+        throw new BadRequestException(`That is more than the ${formatMinor(pos.cashOutstandingMinor, note.currency)} left to pay.`);
+      }
+      const pending = await client.query(
+        `SELECT 1 FROM fee_note_payment_notices WHERE fee_note_id = $1 AND status = 'PENDING'`,
+        [noteId],
+      );
+      if ((pending.rowCount ?? 0) >= 3) {
+        throw new ConflictException('The firm has not yet checked your earlier payments. Please wait for them first.');
+      }
+      if (input.intakeDropId) {
+        const drop = await client.query(
+          `SELECT 1 FROM portal_intake_drops WHERE id = $1 AND matter_id = $2 AND submitted_by_user_id = $3`,
+          [input.intakeDropId, matterId, portal.sub],
+        );
+        if (!drop.rowCount) throw new BadRequestException('intakeDropId: not a file you sent on this matter.');
+      }
+      const ins = await client.query<{ id: string }>(
+        `INSERT INTO fee_note_payment_notices (tenant_id, matter_id, fee_note_id, submitted_by_user_id, amount_minor, paid_on,
+           payer_name, bank_reference, intake_drop_id)
+         VALUES ($1,$2,$3,$4,$5,$6::date,$7,$8,$9) RETURNING id`,
+        [
+          note.tenant_id,
+          matterId,
+          noteId,
+          portal.sub,
+          input.amountMinor,
+          input.paidOn,
+          input.payerName,
+          input.bankReference || null,
+          input.intakeDropId ?? null,
+        ],
+      );
+      await this.audit.appendEvent(client, {
+        tenantId: note.tenant_id,
+        matterId,
+        actorUserId: portal.sub,
+        actorMode: 'PORTAL',
+        action: 'FEE_NOTE_PAYMENT_NOTICE_SENT',
+        entityType: 'fee_note',
+        entityId: noteId,
+        payload: { noticeId: ins.rows[0]!.id, amountMinor: input.amountMinor, paidOn: input.paidOn, proof: Boolean(input.intakeDropId) },
+      });
+      return { id: ins.rows[0]!.id, status: 'PENDING' as const };
+    });
   }
 
   async portalPay(portal: PortalClaims, matterId: string, noteId: string) {
@@ -1004,6 +1266,39 @@ export class FeeNotesController {
     return this.notes.setPaystackKey(user, body);
   }
 
+  @Post('fee-notes/settings/bank-accounts')
+  @HttpCode(200)
+  @RequirePermissions('fee:manage', 'tenant:manage_security')
+  setBankAccounts(@CurrentWorkspaceUser() user: WorkspaceClaims, @Body() body: unknown) {
+    return this.notes.setBankAccounts(user, body);
+  }
+
+  @Post('matters/:matterId/fee-notes/:noteId/payment-notices/:noticeId/confirm')
+  @HttpCode(200)
+  @RequirePermissions('fee:manage')
+  confirmNotice(
+    @CurrentWorkspaceUser() user: WorkspaceClaims,
+    @Param('matterId', new ParseUUIDPipe()) matterId: string,
+    @Param('noteId', new ParseUUIDPipe()) noteId: string,
+    @Param('noticeId', new ParseUUIDPipe()) noticeId: string,
+    @Body() body: unknown,
+  ) {
+    return this.notes.confirmNotice(user, matterId, noteId, noticeId, body);
+  }
+
+  @Post('matters/:matterId/fee-notes/:noteId/payment-notices/:noticeId/reject')
+  @HttpCode(200)
+  @RequirePermissions('fee:manage')
+  rejectNotice(
+    @CurrentWorkspaceUser() user: WorkspaceClaims,
+    @Param('matterId', new ParseUUIDPipe()) matterId: string,
+    @Param('noteId', new ParseUUIDPipe()) noteId: string,
+    @Param('noticeId', new ParseUUIDPipe()) noticeId: string,
+    @Body() body: unknown,
+  ) {
+    return this.notes.rejectNotice(user, matterId, noteId, noticeId, body);
+  }
+
   @Delete('fee-notes/settings/paystack')
   @RequirePermissions('fee:manage', 'tenant:manage_security')
   removePaystack(@CurrentWorkspaceUser() user: WorkspaceClaims) {
@@ -1099,6 +1394,16 @@ export class PortalFeeNotesController {
     @Param('noteId', new ParseUUIDPipe()) noteId: string,
   ) {
     return this.notes.portalDocument(user, matterId, noteId);
+  }
+
+  @Post('matters/:matterId/fee-notes/:noteId/payment-notices')
+  notice(
+    @CurrentPortalUser() user: PortalClaims,
+    @Param('matterId', new ParseUUIDPipe()) matterId: string,
+    @Param('noteId', new ParseUUIDPipe()) noteId: string,
+    @Body() body: unknown,
+  ) {
+    return this.notes.portalNotice(user, matterId, noteId, body);
   }
 
   @Post('matters/:matterId/fee-notes/:noteId/pay')

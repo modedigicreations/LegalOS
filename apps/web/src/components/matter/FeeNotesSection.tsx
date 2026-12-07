@@ -6,12 +6,20 @@ import { BILL_TO_LABELS, PAYMENT_METHOD_LABELS, type BillToType } from '@legalos
 import { useSession } from '@/lib/client/session';
 import { useCan } from '@/lib/client/hooks';
 import { ActionStatus, Disclosure, Empty, Field, Loading, Notice, formatMoney, toMinor, useAction, useApiQuery } from '@/components/ui';
-import { day, feeNoteBadge, type FeeNoteDoc, type FeeNoteView } from '@/components/feenotes/FeeNoteDocument';
+import { day, feeNoteBadge, type FeeNoteDoc, type FeeNoteView, type PaymentNoticeView } from '@/components/feenotes/FeeNoteDocument';
 import { VersionSelect, type Dossier } from './common';
 
 export interface MatterFeeNotes {
   currency: string;
-  settings: { vatRegistered: boolean; vatRateBp: number; whtRateBp: number; defaultDueDays: number; paystackConfigured: boolean };
+  settings: {
+    vatRegistered: boolean;
+    vatRateBp: number;
+    whtRateBp: number;
+    defaultDueDays: number;
+    paystackConfigured: boolean;
+    bankAccountsForCurrency: number;
+  };
+  notices: PaymentNoticeView[];
   suggestedBillTo: { name: string; email: string } | null;
   notes: FeeNoteView[];
   unbilled: Array<{ id: string; kind: 'FEE' | 'DISBURSEMENT'; description: string; workDate: string; amountMinor: number; currency: string }>;
@@ -88,6 +96,12 @@ function PrepareFeeNote({ matterId, data, onDone }: { matterId: string; data: Ma
       }}
     >
       <ActionStatus error={action.error} message={action.message} />
+      {!data.settings.bankAccountsForCurrency ? (
+        <Notice tone="warn">
+          The firm has no {data.currency} bank account in <Link href="/workspace/fee-notes/settings">fee note settings</Link>,
+          so this fee note won&apos;t show the client where to pay.
+        </Notice>
+      ) : null}
       <fieldset className="field">
         <legend>What to bill</legend>
         {data.unbilled.map((e) => (
@@ -223,6 +237,89 @@ function RecordPayment({ matterId, dossier, note, onDone }: { matterId: string; 
   );
 }
 
+/** A client says they paid by transfer; the firm checks its statement, then confirms or rejects. */
+function ConfirmNotice({
+  matterId,
+  note,
+  notice,
+  onDone,
+}: {
+  matterId: string;
+  note: FeeNoteView;
+  notice: PaymentNoticeView;
+  onDone: () => Promise<void>;
+}) {
+  const { api } = useSession();
+  const action = useAction({ persist: true });
+  const [amount, setAmount] = useState((Math.min(notice.amountMinor, note.cashOutstandingMinor) / 100).toFixed(2));
+  const [date, setDate] = useState(notice.paidOn);
+  const [ref, setRef] = useState(notice.bankReference ?? '');
+  const [reason, setReason] = useState('');
+  const base = `matters/${matterId}/fee-notes/${note.id}/payment-notices/${notice.id}`;
+  return (
+    <div className="card-warn" data-testid="payment-notice" style={{ padding: "0.75rem 1rem", margin: "0.75rem 0", borderRadius: 8 }}>
+      <ActionStatus error={action.error} message={action.message} />
+      <div className="title">
+        {notice.submittedByName ?? 'The client'} says they paid {formatMoney(notice.amountMinor, note.currency)} on {day(notice.paidOn)}
+      </div>
+      <div className="meta">
+        From {notice.payerName}
+        {notice.bankReference ? ` · reference ${notice.bankReference}` : ''}
+        {notice.hasProof ? ' · receipt sent (see Documents, waiting for review)' : ' · no receipt sent'}
+      </div>
+      <p className="hint">Check the firm&apos;s bank statement before confirming. Confirming records the payment on {note.number}.</p>
+      <div className="form-grid">
+        <Field label={`Amount received (${note.currency})`}>
+          <input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        </Field>
+        <Field label="Date on the statement">
+          <input type="date" min={note.issueDate} max={lagosToday()} value={date} onChange={(e) => setDate(e.target.value)} />
+        </Field>
+        <Field label="Statement reference">
+          <input maxLength={120} value={ref} onChange={(e) => setRef(e.target.value)} />
+        </Field>
+      </div>
+      <div className="money-row" style={{ justifyContent: 'flex-start' }}>
+        <button
+          type="button"
+          className="btn btn-small"
+          disabled={action.busy}
+          onClick={() =>
+            void action.run(async () => {
+              if (ref.trim().length < 2) throw new Error('Enter the reference from the bank statement.');
+              await api(`${base}/confirm`, { body: { amountMinor: toMinor(amount), receivedOn: date, reference: ref } });
+              await onDone();
+              return `Payment confirmed and recorded on ${note.number}.`;
+            })
+          }
+        >
+          Confirm payment
+        </button>
+      </div>
+      <Disclosure summary="Not on the statement?">
+        <Field label="What to tell the client" hint="The client sees this">
+          <input maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. We can't find this transfer on our statement" />
+        </Field>
+        <button
+          type="button"
+          className="btn btn-secondary btn-small"
+          disabled={action.busy}
+          onClick={() =>
+            void action.run(async () => {
+              if (reason.trim().length < 5) throw new Error('Tell the client why (at least 5 characters).');
+              await api(`${base}/reject`, { body: { reason } });
+              await onDone();
+              return 'The client has been told the payment was not found.';
+            })
+          }
+        >
+          Tell the client it was not found
+        </button>
+      </Disclosure>
+    </div>
+  );
+}
+
 function NoteActions({ matterId, note, onDone }: { matterId: string; note: FeeNoteView; onDone: () => Promise<void> }) {
   const { api } = useSession();
   const action = useAction({ persist: true });
@@ -330,6 +427,11 @@ export function FeeNotesSection({
                   </div>
                   {feeNoteBadge(n)}
                 </div>
+                {canManage
+                  ? data.notices
+                      .filter((x) => x.feeNoteId === n.id && x.status === 'PENDING')
+                      .map((x) => <ConfirmNotice key={x.id} matterId={matterId} note={n} notice={x} onDone={refresh} />)
+                  : null}
                 {canManage && n.status !== 'PAID' && n.status !== 'CANCELLED' ? (
                   <>
                     <Disclosure summary={`Record a payment on ${n.number}`}>

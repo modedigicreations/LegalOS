@@ -32,6 +32,7 @@ export interface FeeNoteRow {
   firm_name: string;
   firm_tin: string | null;
   payment_instructions: string | null;
+  pay_to: Array<{ id: string; bankName: string; accountName: string; accountNumber: string; currency: string }>;
   notes: string | null;
   share_with_client: boolean;
   issued_by_user_id: string;
@@ -44,7 +45,7 @@ export interface FeeNoteRow {
 export const FEE_NOTE_COLUMNS = `n.id, n.tenant_id, n.matter_id, n.number, n.status, n.bill_to_name, n.bill_to_address, n.bill_to_email,
   n.bill_to_type, to_char(n.issue_date, 'YYYY-MM-DD') AS issue_date, to_char(n.due_date, 'YYYY-MM-DD') AS due_date,
   n.currency, n.fees_minor, n.disbursements_minor, n.vat_rate_bp, n.vat_minor, n.wht_rate_bp, n.wht_minor, n.total_minor,
-  n.paid_cash_minor, n.wht_credited_minor, n.firm_name, n.firm_tin, n.payment_instructions, n.notes, n.share_with_client,
+  n.paid_cash_minor, n.wht_credited_minor, n.firm_name, n.firm_tin, n.payment_instructions, n.pay_to, n.notes, n.share_with_client,
   n.issued_by_user_id, n.created_at, n.paid_at, n.cancelled_reason, n.cancelled_at`;
 
 export function notePosition(n: FeeNoteRow) {

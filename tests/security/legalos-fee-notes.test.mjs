@@ -381,6 +381,85 @@ describe('LegalOS fee notes', () => {
     assert.equal(ngn.whtAwaited, 30_000 * N);
   });
 
+  it('bank transfer: firm accounts are guarded, copied onto each note, and client notices are confirmed by the firm', async () => {
+    const acct = { id: 'gtb-office', bankName: 'GTBank', accountName: 'Nwosu & Partners', accountNumber: '0123456789', currency: 'NGN' };
+    assert.equal((await post('/api/v1/fee-notes/settings/bank-accounts', { accounts: [acct] }, paralegalAuth)).status, 403);
+    assert.equal((await post('/api/v1/fee-notes/settings/bank-accounts', { accounts: [acct] }, partnerAuth)).status, 403, 'only the managing partner');
+    const bad = await post('/api/v1/fee-notes/settings/bank-accounts', { accounts: [{ ...acct, accountNumber: '012345678' }] });
+    assert.equal(bad.status, 400, 'a NUBAN has 10 digits');
+    const set = await post('/api/v1/fee-notes/settings/bank-accounts', { accounts: [acct] });
+    assert.equal(set.status, 200, JSON.stringify(set.body));
+    assert.equal((await get('/api/v1/fee-notes/settings')).body.bankAccounts[0].accountNumber, '0123456789');
+    const audit = await adminPool.query(
+      `SELECT canonical_payload_json AS p FROM audit_events WHERE action = 'FEE_NOTE_BANK_ACCOUNTS_CHANGED' ORDER BY seq_no DESC LIMIT 1`,
+    );
+    assert.ok(audit.rows[0].p.includes('••6789') && !audit.rows[0].p.includes('0123456789'), 'audit shows only the last four digits');
+
+    const f = await fee('FIXED_FEE', 'Perfection of title', 200_000 * N);
+    const n = await post(notes(), { feeEntryIds: [f], billToName: 'Zenith Holdings Ltd', billToType: 'COMPANY', issueDate: today, dueDays: 14 });
+    assert.equal(n.status, 201, JSON.stringify(n.body));
+    const id = n.body.id;
+    // A later change of account never alters a note already sent.
+    await post('/api/v1/fee-notes/settings/bank-accounts', { accounts: [{ ...acct, accountNumber: '9876543210' }] });
+    const doc = await get(notes(`/${id}`));
+    assert.equal(doc.body.note.payTo[0].accountNumber, '0123456789');
+    await assert.rejects(adminPool.query(`UPDATE fee_notes SET pay_to = '[]'::jsonb WHERE id = $1`, [id]), /FEE_NOTE_IMMUTABLE/);
+
+    const portal = (suffix) => `/api/v1/portal/matters/${matterId}/fee-notes${suffix}`;
+    const list = await get(portal(''), clientAuth);
+    assert.equal(list.body.notes.find((x) => x.id === id).payTo[0].accountNumber, '0123456789');
+    const notice = (body) => post(portal(`/${id}/payment-notices`), body, clientAuth);
+    assert.equal((await notice({ amountMinor: 195_001 * N, paidOn: today, payerName: 'Zenith Holdings Ltd' })).status, 400, 'more than the cash due');
+    assert.equal((await notice({ amountMinor: 1_000 * N, paidOn: addCalendarDays(today, 2), payerName: 'Zenith' })).status, 400, 'future date');
+    assert.equal((await notice({ amountMinor: 1_000 * N, paidOn: today, payerName: 'Zenith', intakeDropId: noteId })).status, 400, 'not their upload');
+    // Proof uploads follow the firm's existing per-party switch.
+    await adminPool.query(`UPDATE matter_parties SET can_submit_quarantined_intake = true WHERE matter_id = $1 AND party_role = 'CLIENT'`, [matterId]);
+    const drop = await post(
+      `/api/v1/portal/matters/${matterId}/intake-drops`,
+      {
+        title: 'Transfer receipt',
+        fileName: 'receipt.pdf',
+        mimeType: 'application/pdf',
+        purpose: 'PAYMENT_RECEIPT',
+        contentBase64: Buffer.from('%PDF-1.4 GTBank transfer NGN 100,000').toString('base64'),
+      },
+      clientAuth,
+    );
+    assert.equal(drop.status, 201, JSON.stringify(drop.body));
+    const sent = await notice({ amountMinor: 100_000 * N, paidOn: today, payerName: 'Zenith Holdings Ltd', bankReference: 'NIP-0001', intakeDropId: drop.body.intakeId });
+    assert.equal(sent.status, 201, JSON.stringify(sent.body));
+    assert.equal((await get(notes(`/${id}`))).body.note.paidCashMinor, 0, 'nothing is recorded until the firm confirms');
+    assert.equal((await post(portal(`/${id}/payment-notices`), { amountMinor: 100, paidOn: today, payerName: 'X Y' }, otherFirmAuth)).status >= 401, true);
+
+    const firm = await get('/api/v1/fee-notes');
+    assert.ok(firm.body.paymentsToConfirm.some((x) => x.id === sent.body.id && x.hasProof));
+    const confirm = (nid, body, h = auth) => post(notes(`/${id}/payment-notices/${nid}/confirm`), body, h);
+    assert.equal((await confirm(sent.body.id, { amountMinor: 100_000 * N, receivedOn: today, reference: 'NIP-0001' }, paralegalAuth)).status, 403);
+    const ok = await confirm(sent.body.id, { amountMinor: 100_000 * N, receivedOn: today, reference: 'GTB statement NIP-0001' });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.status, 'PART_PAID');
+    assert.equal((await confirm(sent.body.id, { amountMinor: 100_000 * N, receivedOn: today, reference: 'again' })).status, 409, 'once only');
+
+    const second = await notice({ amountMinor: 50_000 * N, paidOn: today, payerName: 'Zenith Holdings Ltd' });
+    const reject = (body) => post(notes(`/${id}/payment-notices/${second.body.id}/reject`), body);
+    assert.equal((await reject({ reason: 'no' })).status, 400);
+    assert.equal((await reject({ reason: 'No such transfer on our statement' })).status, 200);
+    const mine = (await get(portal(''), clientAuth)).body.notices.filter((x) => x.feeNoteId === id);
+    assert.deepEqual(mine.map((x) => x.status).sort(), ['CONFIRMED', 'REJECTED']);
+    assert.equal(mine.find((x) => x.status === 'REJECTED').decisionNote, 'No such transfer on our statement');
+    await assert.rejects(
+      adminPool.query(`UPDATE fee_note_payment_notices SET amount_minor = 1 WHERE id = $1`, [second.body.id]),
+      /PAYMENT_NOTICE_FINAL/,
+    );
+    await assert.rejects(
+      appPool.query(`DELETE FROM fee_note_payment_notices WHERE id = $1`, [second.body.id]),
+      /permission denied/,
+    );
+
+    for (let i = 0; i < 3; i++) assert.equal((await notice({ amountMinor: 1_000 * N, paidOn: today, payerName: 'Zenith' })).status, 201);
+    assert.equal((await notice({ amountMinor: 1_000 * N, paidOn: today, payerName: 'Zenith' })).status, 409, 'no flood of unchecked notices');
+  });
+
   it('keeps firms apart', async () => {
     assert.equal((await get(notes(`/${noteId}`), otherFirmAuth)).status, 404);
     const theirs = await get('/api/v1/fee-notes', otherFirmAuth);

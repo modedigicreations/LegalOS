@@ -150,7 +150,9 @@ Bills to clients, numbered and kept matter by matter (Workspace → **Fee notes*
 
 - **Issuing:** tick the unbilled, billable fee and disbursement entries, say who is billed (individual, company or government) and issue. Numbers are gapless per firm and year (e.g. `FN/2026/0001`). The entries become `INVOICED` and can't go on a second fee note.
 - **VAT and WHT:** when the firm is registered for VAT, VAT (7.5% by default) is charged on fees, not disbursements. For companies and government, the note shows the withholding tax they deduct from fees (10% by default; set the rate in settings) and the cash to pay. The WHT part is settled when the credit note arrives (record it as a "WHT credit note" payment).
-- **Payments:** bank transfer, cheque, cash or POS, never more than is due. A note is part paid, awaiting the WHT credit note, or paid. When it is paid, its entries become `PAID`. A payment recorded by mistake is reversed with a reason, never edited or deleted.
+- **Bank transfer first:** the managing partner saves the firm's office account(s) in **Fee notes → Settings → Where clients pay**. Changing them asks for a fresh authenticator code and is written to the audit ledger (showing only the last four digits), because a swapped account number is how fee payments get stolen. Each fee note keeps a copy of the account it was issued with, so a later change never alters a note already sent.
+- **"I have paid":** on the portal the client sees the account number (with a copy button), the note number to quote, and a warning that the firm never changes its bank details by email, phone or WhatsApp. After paying, they tell the firm the amount, date and transfer reference, and can attach the receipt (if the firm lets that client upload files; receipts are quarantined like any portal upload). Nothing is recorded until the firm checks its bank statement. **Payments to confirm** on the Fee notes page lists these. Confirming records the payment on the note; rejecting tells the client why. A notice is decided once and never edited, and a client can have at most three waiting on one note.
+- **Payments:** bank transfer, cheque, cash or POS can also be recorded directly, never more than is due. A note is part paid, awaiting the WHT credit note, or paid. When it is paid, its entries become `PAID`. A payment recorded by mistake is reversed with a reason, never edited or deleted.
 - **From client money:** on the Client money tab, a transfer to the office account can pay an open fee note. When it is approved, the payment is recorded on the fee note.
 - **Cancelling:** only a fee note with no payments can be cancelled. Its entries go back to unbilled; the number stays used.
 - **Fixed once issued:** a database trigger refuses changes to an issued note's lines and totals.
@@ -159,11 +161,12 @@ Bills to clients, numbered and kept matter by matter (Workspace → **Fee notes*
 - **Printing:** each note opens as a document that prints cleanly on A4 or saves as PDF.
 - **Portal:** the portal user with the CLIENT role sees the firm's fee notes on their matter and can open, print and pay them.
 
-### Online payment (Paystack)
+### Optional: card payments (Paystack)
 
-The managing partner (or anyone with `fee:manage` and `tenant:manage_security`) connects the firm's own Paystack
+Not needed to get paid. It only adds a "Pay by card" button to the portal, and the firm must first open a Paystack
+business account and pass Paystack's checks. When that is done, the managing partner (or anyone with `fee:manage` and `tenant:manage_security`) connects the firm's own Paystack
 secret key in **Fee notes → Settings**. LegalOS checks it with Paystack, stores it encrypted, and only shows the last
-four characters. Clients can then press **Pay online** on their portal; the money goes straight into the firm's
+four characters. Clients can then press **Pay by card instead** on their portal; the money goes straight into the firm's
 Paystack account. The payment is recorded when the client comes back from Paystack, or when Paystack calls the
 webhook. In Paystack, set the webhook URL to the **API** address followed by `/api/v1/webhooks/paystack`. The webhook
 is checked against Paystack's HMAC-SHA512 signature, every payment is confirmed with Paystack before it is

@@ -56,6 +56,7 @@ interface MatterMoney {
   positions: Array<{ bankAccountId: string; currency: string; posted: number; pendingOut: number; available: number }>;
   entries: MoneyEntryView[];
   invoicedFees: Array<{ id: string; description: string; amountMinor: number; currency: string; invoiceReference: string | null }>;
+  openFeeNotes?: Array<{ id: string; number: string; currency: string; dueMinor: number }>;
 }
 
 const lagosToday = () => new Date(Date.now() + 3_600_000).toISOString().slice(0, 10);
@@ -176,6 +177,7 @@ function RequestPayout({
   const pos = data.positions.find((p) => p.bankAccountId === accountId);
   const currency = pos?.currency ?? 'NGN';
   const fees = data.invoicedFees.filter((f) => f.currency === currency);
+  const notes = (data.openFeeNotes ?? []).filter((n) => n.currency === currency && n.dueMinor > 0);
   return (
     <form
       onSubmit={(e) => {
@@ -189,7 +191,8 @@ function RequestPayout({
               entryDate: date,
               counterparty: to,
               purpose,
-              feeEntryId: type === 'TRANSFER_TO_OFFICE' && feeId ? feeId : undefined,
+              feeEntryId: type === 'TRANSFER_TO_OFFICE' && feeId && !feeId.startsWith('note:') ? feeId : undefined,
+              feeNoteId: type === 'TRANSFER_TO_OFFICE' && feeId.startsWith('note:') ? feeId.slice(5) : undefined,
               evidenceDocumentVersionId: evidence || undefined,
             },
           });
@@ -221,11 +224,17 @@ function RequestPayout({
         </Field>
         <AccountSelect accounts={funded} value={accountId} onChange={setAccountId} />
         {type === 'TRANSFER_TO_OFFICE' ? (
-          <Field label="Billed fee it pays" hint="Only fees already billed to the client can be taken">
+          <Field label="Billed fee it pays" hint="Only fees already billed to the client, on a fee note or otherwise, can be taken">
             <select
               value={feeId}
               onChange={(e) => {
                 setFeeId(e.target.value);
+                const fn = notes.find((x) => `note:${x.id}` === e.target.value);
+                if (fn) {
+                  setAmount((fn.dueMinor / 100).toFixed(2));
+                  setPurpose(`Payment of fee note ${fn.number}`);
+                  if (!to) setTo('Office account');
+                }
                 const f = fees.find((x) => x.id === e.target.value);
                 if (f) {
                   setAmount((f.amountMinor / 100).toFixed(2));
@@ -235,6 +244,11 @@ function RequestPayout({
               }}
             >
               <option value="">Not linked to a fee entry</option>
+              {notes.map((n) => (
+                <option key={n.id} value={`note:${n.id}`}>
+                  Fee note {n.number} · {formatMoney(n.dueMinor, n.currency)} due
+                </option>
+              ))}
               {fees.map((f) => (
                 <option key={f.id} value={f.id}>
                   {f.invoiceReference ?? 'Billed'} · {f.description} · {formatMoney(f.amountMinor, f.currency)}

@@ -59,6 +59,7 @@ export const RequestPayoutSchema = z.object({
   bankReference: z.string().trim().max(120).optional(),
   purpose: z.string().trim().min(3).max(500),
   feeEntryId: z.string().uuid().optional(),
+  feeNoteId: z.string().uuid().optional(),
   evidenceDocumentVersionId: z.string().uuid().optional(),
 });
 

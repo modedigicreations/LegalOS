@@ -22,6 +22,8 @@ import {
   useApiQuery,
 } from '@/components/ui';
 import { VersionSelect, type Dossier, type TabProps } from './common';
+import { FeeNotesSection, type MatterFeeNotes } from './FeeNotesSection';
+import { computeScaleFee, type ScaleFee } from '@legalos/contracts';
 
 interface FeesResponse {
   currency: string;
@@ -29,7 +31,7 @@ interface FeesResponse {
   entries: Row[];
 }
 
-function RecordFee({ matterId, dossier, onDone }: { matterId: string; dossier: Dossier; onDone: () => Promise<void> }) {
+function RecordFee({ matterId, dossier, scales, onDone }: { matterId: string; dossier: Dossier; scales: ScaleFee[]; onDone: () => Promise<void> }) {
   const { api } = useSession();
   const [type, setType] = useState<'TIME' | 'FIXED_FEE' | 'DISBURSEMENT'>('TIME');
   const [description, setDescription] = useState('');
@@ -39,6 +41,7 @@ function RecordFee({ matterId, dossier, onDone }: { matterId: string; dossier: D
   const [amount, setAmount] = useState('');
   const [receipt, setReceipt] = useState('');
   const [billable, setBillable] = useState(true);
+  const consideration = Number(dossier.propertyTransaction?.agreed_purchase_price_minor ?? 0);
   const action = useAction();
   return (
     <form
@@ -93,6 +96,26 @@ function RecordFee({ matterId, dossier, onDone }: { matterId: string; dossier: D
             <input required inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
           </Field>
         )}
+        {type === 'FIXED_FEE' && scales.length && consideration ? (
+          <Field label="Use a scale" hint={`On the agreed price of ${formatMoney(consideration, dossier.matter.currency)}`}>
+            <select
+              value=""
+              onChange={(e) => {
+                const sc = scales.find((x) => x.id === e.target.value);
+                if (!sc) return;
+                setAmount((computeScaleFee(consideration, sc) / 100).toFixed(2));
+                if (!description) setDescription(`Professional fees: ${sc.name} (${sc.rateBp / 100}% scale)`);
+              }}
+            >
+              <option value="">Choose a scale…</option>
+              {scales.map((sc) => (
+                <option key={sc.id} value={sc.id}>
+                  {sc.name} · {sc.rateBp / 100}%
+                </option>
+              ))}
+            </select>
+          </Field>
+        ) : null}
         {type === 'DISBURSEMENT' ? (
           <VersionSelect dossier={dossier} value={receipt} onChange={setReceipt} label="Receipt" />
         ) : null}
@@ -154,6 +177,9 @@ function StatusChanger({ matterId, entry, onDone }: { matterId: string; entry: R
 export function FeesTab({ matterId, dossier }: TabProps) {
   const can = useCan();
   const fees = useApiQuery<FeesResponse>(can('fee:read') ? `matters/${matterId}/fees` : null);
+  const feeNotes = useApiQuery<MatterFeeNotes>(can('fee:read') ? `matters/${matterId}/fee-notes` : null);
+  const settings = useApiQuery<{ scales: ScaleFee[] }>(can('fee:read') ? 'fee-notes/settings' : null);
+  const onNote = new Set((feeNotes.data?.notes ?? []).filter((n) => n.status !== 'CANCELLED').map((n) => n.number));
   if (!can('fee:read')) return <Notice tone="warn">Your role can&apos;t see fees.</Notice>;
   const cur = fees.data?.currency ?? dossier.matter.currency;
   const t = fees.data?.totals;
@@ -181,9 +207,17 @@ export function FeesTab({ matterId, dossier }: TabProps) {
       ) : null}
       {can('fee:record') ? (
         <Disclosure summary="Record time or a fee">
-          <RecordFee matterId={matterId} dossier={dossier} onDone={fees.reload} />
+          <RecordFee
+            matterId={matterId}
+            dossier={dossier}
+            scales={settings.data?.scales ?? []}
+            onDone={async () => {
+              await Promise.all([fees.reload(), feeNotes.reload()]);
+            }}
+          />
         </Disclosure>
       ) : null}
+      <FeeNotesSection matterId={matterId} dossier={dossier} query={feeNotes} onChange={fees.reload} />
       <section className="card">
         <h2>Entries</h2>
         {fees.error ? <Notice tone="error">{fees.error}</Notice> : null}
@@ -192,7 +226,7 @@ export function FeesTab({ matterId, dossier }: TabProps) {
         <ul className="list">
           {(fees.data?.entries ?? []).map((e) => (
             <li key={e.id} style={{ display: 'block' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <div className="main">
                   <div className="title">
                     {e.description} — {formatMoney(e.amountMinor, e.currency)}
@@ -206,7 +240,9 @@ export function FeesTab({ matterId, dossier }: TabProps) {
                 </div>
                 <StatusBadge status={e.status} />
               </div>
-              {can('fee:manage') ? <StatusChanger matterId={matterId} entry={e} onDone={fees.reload} /> : null}
+              {can('fee:manage') && !(e.status === 'INVOICED' && onNote.has(e.invoiceReference)) ? (
+                <StatusChanger matterId={matterId} entry={e} onDone={fees.reload} />
+              ) : null}
             </li>
           ))}
         </ul>

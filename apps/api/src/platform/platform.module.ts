@@ -19,6 +19,11 @@ import { buildOtpAuthUri, generateTotpSecret, hashPassword } from '@legalos/cryp
 import { withPlatformContext, withSystemContext } from '@legalos/db';
 import { AuthModule, AuthService } from '../auth/auth.module.js';
 import {
+  AnnouncementsService,
+  PortalAnnouncementsController,
+  WorkspaceAnnouncementsController,
+} from './announcements.js';
+import {
   AuditLedgerService,
   CryptoService,
   CurrentPlatformUser,
@@ -106,7 +111,7 @@ export class PlatformService implements OnApplicationBootstrap {
   }
 
   /** Workspace administration needs a changed password and enrolled MFA. */
-  private async requireReady(actor: PlatformClaims): Promise<PlatformUserRow> {
+  async requireReady(actor: PlatformClaims): Promise<PlatformUserRow> {
     const user = await this.loadUser(actor.sub);
     if (user.must_change_password) {
       throw new ForbiddenException('PASSWORD_CHANGE_REQUIRED: Change the initial password first.');
@@ -234,12 +239,43 @@ export class PlatformService implements OnApplicationBootstrap {
   reinstate(actor: PlatformClaims, tenantId: string, body: unknown) {
     return this.setSuspension(actor, tenantId, body, false);
   }
+
+  /** For high-impact platform actions: a ready admin plus a fresh authenticator code. */
+  async verifyAdminCode(actor: PlatformClaims, code: string): Promise<void> {
+    const user = await this.requireReady(actor);
+    // Caps guessing at the code, across every action that asks for it.
+    this.rateLimiter.assertWithinLimit({ key: `platform-code:${actor.sub}`, maxRequests: 10, windowMs: 5 * 60_000 });
+    await this.auth.verifyAndConsumeStepUpTotp(actor.sub, user.totp_secret_encrypted!, code);
+  }
 }
 
 @PlatformOnly()
 @Controller('api/v1/platform')
 export class PlatformController {
-  constructor(private readonly platform: PlatformService) {}
+  constructor(
+    private readonly platform: PlatformService,
+    private readonly announcements: AnnouncementsService,
+  ) {}
+
+  @Get('announcements')
+  async listAnnouncements(@CurrentPlatformUser() user: PlatformClaims) {
+    await this.platform.requireReady(user);
+    return this.announcements.list(user);
+  }
+
+  @Post('announcements')
+  postAnnouncement(@CurrentPlatformUser() user: PlatformClaims, @Body() body: unknown) {
+    return this.announcements.post(user, body, (_id, code) => this.platform.verifyAdminCode(user, code));
+  }
+
+  @Post('announcements/:id/withdraw')
+  withdrawAnnouncement(
+    @CurrentPlatformUser() user: PlatformClaims,
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() body: unknown,
+  ) {
+    return this.announcements.withdraw(user, id, body, (_id, code) => this.platform.verifyAdminCode(user, code));
+  }
 
   @Get('me')
   me(@CurrentPlatformUser() user: PlatformClaims) {
@@ -287,7 +323,8 @@ export class PlatformController {
 
 @Module({
   imports: [AuthModule],
-  controllers: [PlatformController],
-  providers: [PlatformService],
+  controllers: [PlatformController, WorkspaceAnnouncementsController, PortalAnnouncementsController],
+  providers: [PlatformService, AnnouncementsService],
+  exports: [AnnouncementsService],
 })
 export class PlatformModule {}

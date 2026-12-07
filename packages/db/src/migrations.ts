@@ -980,6 +980,8 @@ REVOKE DELETE ON reminder_outbox FROM legalos_app;
 -- Contracts are terminated, never deleted; templates are deactivated
 REVOKE DELETE ON contracts FROM legalos_app;
 REVOKE DELETE ON contract_templates FROM legalos_app;
+-- Announcements are withdrawn, never deleted
+REVOKE DELETE ON platform_announcements FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -1375,6 +1377,104 @@ BEGIN
            (SELECT max(ae.occurred_at) FROM audit_events ae WHERE ae.tenant_id = t.id)
       FROM tenants t
      ORDER BY t.created_at DESC;
+END;
+$$;
+`;
+
+// ============================================================================
+// ACCOUNT RECOVERY & PLATFORM ANNOUNCEMENTS
+// Password reset tokens are stored only as SHA-256 hashes, single use and
+// short-lived. Announcements are platform-wide notices (no tenant data); the
+// only cross-workspace read is the recipient function below, which returns
+// names and emails of active staff or portal clients, and only inside a
+// PLATFORM session.
+// ============================================================================
+export const LEGALOS_ACCOUNT_SQL = `
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  expires_at timestamptz NOT NULL,
+  used_at timestamptz,
+  requested_ip text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS password_reset_tokens_user_idx ON password_reset_tokens (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_announcements (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  title text NOT NULL CHECK (char_length(title) BETWEEN 3 AND 120),
+  body text NOT NULL CHECK (char_length(body) BETWEEN 10 AND 2000),
+  audience text NOT NULL CHECK (audience IN ('ALL', 'STAFF', 'CLIENTS')),
+  send_email boolean NOT NULL DEFAULT false,
+  status text NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENDING', 'SENT', 'WITHDRAWN')),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  emailed_count integer NOT NULL DEFAULT 0,
+  email_failed_count integer NOT NULL DEFAULT 0,
+  delivery_cursor uuid,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  sent_at timestamptz,
+  withdrawn_at timestamptz,
+  withdrawn_by_user_id uuid REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS platform_announcements_created_idx ON platform_announcements (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_announcement_dismissals (
+  announcement_id uuid NOT NULL REFERENCES platform_announcements(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  dismissed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (announcement_id, user_id)
+);
+
+-- Recipients of an announcement, in user id order, after p_after (paging).
+CREATE OR REPLACE FUNCTION platform_announcement_recipients(p_audience text, p_after uuid, p_limit integer)
+RETURNS TABLE(user_id uuid, email text, full_name text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF app_mode() IS DISTINCT FROM 'PLATFORM' THEN
+    RAISE EXCEPTION 'platform_announcement_recipients requires a platform session';
+  END IF;
+  RETURN QUERY
+    SELECT u.id, u.email, u.full_name
+      FROM users u
+     WHERE (p_after IS NULL OR u.id > p_after)
+       AND (
+         (p_audience IN ('ALL', 'STAFF') AND EXISTS (
+            SELECT 1 FROM tenant_members tm JOIN tenants t ON t.id = tm.tenant_id
+             WHERE tm.user_id = u.id AND tm.is_active AND t.suspended_at IS NULL))
+         OR
+         (p_audience IN ('ALL', 'CLIENTS') AND EXISTS (
+            SELECT 1 FROM matter_parties mp JOIN tenants t ON t.id = mp.tenant_id
+             WHERE mp.user_id = u.id AND mp.portal_access_enabled AND t.suspended_at IS NULL))
+       )
+     ORDER BY u.id
+     LIMIT LEAST(GREATEST(p_limit, 1), 1000);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION platform_announcement_audience_counts()
+RETURNS TABLE(staff integer, clients integer, everyone integer)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF app_mode() IS DISTINCT FROM 'PLATFORM' THEN
+    RAISE EXCEPTION 'platform_announcement_audience_counts requires a platform session';
+  END IF;
+  RETURN QUERY
+    WITH s AS (
+      SELECT DISTINCT tm.user_id FROM tenant_members tm JOIN tenants t ON t.id = tm.tenant_id
+       WHERE tm.is_active AND t.suspended_at IS NULL
+    ), c AS (
+      SELECT DISTINCT mp.user_id FROM matter_parties mp JOIN tenants t ON t.id = mp.tenant_id
+       WHERE mp.portal_access_enabled AND t.suspended_at IS NULL
+    )
+    SELECT (SELECT count(*)::int FROM s), (SELECT count(*)::int FROM c),
+           (SELECT count(*)::int FROM (SELECT user_id FROM s UNION SELECT user_id FROM c) x);
 END;
 $$;
 `;

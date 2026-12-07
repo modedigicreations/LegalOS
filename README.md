@@ -80,6 +80,22 @@ Who is an admin is set by the API's environment:
 | `SUPERADMIN_INITIAL_PASSWORD` | 12+ characters. Used only to create a listed account that doesn't exist yet. That account must change it and set up an authenticator app before it can do anything. |
 | `SUPERADMIN_NAME` | Display name for a newly created admin (optional). |
 
+### Announcements
+
+Platform admins post notices under **Platform → Announcements** to firm staff,
+portal clients or both. Each shows as a banner after sign-in for 30 days, until
+the person dismisses it or an admin withdraws it, and can also be emailed
+(sent in the background; a restart resumes without emailing anyone twice).
+Posting and withdrawing need the admin's authenticator code.
+
+## Password reset
+
+`/forgot-password` emails a single-use link valid for 30 minutes (only its
+hash is stored; the token travels in the URL fragment). The answer is the same
+whether or not the account exists. Accounts with an authenticator app must also
+enter a code. A reset signs out every device and is written to each
+workspace's audit ledger.
+
 ## Deploying (Railway)
 
 API service (`npm run build:packages && npm run build -w @legalos/api`,
@@ -99,7 +115,10 @@ API mounted at `/data`:
 | `CORS_ORIGINS` | the web app's public URL |
 | `TRUST_PROXY` | `uniquelocal` |
 | `SUPERADMIN_EMAIL`, `SUPERADMIN_INITIAL_PASSWORD` | see above |
-| `TERMII_*`, `NOTIFY_EMAIL_WEBHOOK_*` | optional; reminders are queued but not sent without them |
+| `RESEND_API_KEY`, `EMAIL_FROM` | Resend API key and a sender on a domain verified in Resend, e.g. `LegalOS <noreply@yourdomain>`. Needed for password-reset emails, emailed announcements and email reminders. |
+| `EMAIL_REPLY_TO` | optional reply-to address |
+| `LEGALOS_PUBLIC_URL` | the web app's public URL, used for links in emails (falls back to the first `CORS_ORIGINS` entry) |
+| `TERMII_*`, `NOTIFY_EMAIL_WEBHOOK_*` | optional; SMS, or an email webhook when Resend isn't set |
 
 Web service: `LEGALOS_API_URL=http://${{@legalos/api.RAILWAY_PRIVATE_DOMAIN}}:4200`,
 `LEGALOS_WEB_FORWARD_CLIENT_IP=true`, and once a custom domain is attached

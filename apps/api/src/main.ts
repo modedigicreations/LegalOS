@@ -68,7 +68,25 @@ const isDirectRun =
 if (isDirectRun) {
   const port = Number(process.env.PORT ?? 4200);
   createLegalOsApp()
-    .then((app) => app.listen(port))
+    .then(async (app) => {
+      // Railway stops the old container with SIGTERM on every deploy. Close
+      // cleanly and exit 0 so a routine redeploy is not reported as a crash.
+      let stopping = false;
+      const stop = (signal: string) => {
+        if (stopping) return;
+        stopping = true;
+        console.log(`LegalOS API received ${signal}; shutting down.`);
+        const force = setTimeout(() => process.exit(0), 10_000);
+        force.unref();
+        app
+          .close()
+          .catch((err: unknown) => console.error('Error during shutdown:', err))
+          .finally(() => process.exit(0));
+      };
+      process.on('SIGTERM', () => stop('SIGTERM'));
+      process.on('SIGINT', () => stop('SIGINT'));
+      await app.listen(port);
+    })
     .then(() => {
       console.log(`LegalOS High-Assurance API listening on port ${port}`);
     })

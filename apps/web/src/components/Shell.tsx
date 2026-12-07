@@ -12,6 +12,7 @@ const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
     { href: '/workspace', label: 'Dashboard' },
     { href: '/workspace/matters', label: 'Matters' },
     { href: '/workspace/court', label: 'Court diary' },
+    { href: '/workspace/property', label: 'Completions' },
     { href: '/workspace/deadlines', label: 'Deadlines' },
     { href: '/workspace/fee-notes', label: 'Fee notes' },
     { href: '/workspace/client-money', label: 'Client money' },

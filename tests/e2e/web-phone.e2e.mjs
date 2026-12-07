@@ -567,6 +567,47 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await noOverflow('bundle final');
   }
 
+  // ---------- property completion tracker ----------
+  {
+    const isoDaysAgo = (n) => new Date(Date.now() + 3600_000 - n * 86_400_000).toISOString().slice(0, 10);
+    await page.goto(`${matterUrl}?tab=completion`);
+    await page.locator('[data-testid="completion-summary"]').waitFor();
+    check('completion starts at the offer', /0 of 10 steps done · next: Offer accepted/.test(await page.locator('[data-testid="completion-summary"]').innerText()));
+    const stepBox = (summary) => page.locator('details', { has: page.locator('summary', { hasText: summary }) });
+    await stepBox('Record: Offer accepted').locator('summary').click();
+    await stepBox('Record: Offer accepted').getByLabel('Date done').fill(isoDaysAgo(40));
+    await stepBox('Record: Offer accepted').getByRole('button', { name: 'Save' }).click();
+    await page.locator('.flash', { hasText: 'Offer accepted recorded' }).waitFor();
+    const exec = stepBox('Record: Deed of assignment executed');
+    await exec.locator('summary').click();
+    await exec.getByLabel('Date done').fill(isoDaysAgo(10));
+    await exec.getByLabel('Reference (optional)').fill('Executed at our Ikoyi office');
+    await shot('11m-completion-record');
+    await noOverflow('completion record form');
+    await exec.getByRole('button', { name: 'Save' }).click();
+    await page.locator('.flash', { hasText: 'Next: Stamp the deed of assignment' }).waitFor();
+    const stampRow = page.locator('[data-testid="completion-steps"] > li', { hasText: 'Deed stamped' });
+    check('execution starts the 30-day stamping deadline', /Due .*Stamp Duties Act/.test(await stampRow.innerText()), await stampRow.innerText());
+    await page.locator('summary', { hasText: 'Target date and client view' }).click();
+    await page.getByLabel('Target completion date (optional)').fill(new Date(Date.now() + 90 * 86_400_000).toISOString().slice(0, 10));
+    await page.getByRole('button', { name: 'Save settings' }).click();
+    await page.locator('.flash', { hasText: 'Saved.' }).waitFor();
+    check('target completion date shown', /target /.test(await page.locator('[data-testid="completion-summary"]').innerText()));
+    await shot('11n-completion');
+    await noOverflow('completion tab');
+
+    await page.goto(`${WEB}/workspace/deadlines`);
+    const inRegister = await page.getByText('Stamp the deed of assignment').first().waitFor({ timeout: 10000 }).then(() => true, () => false);
+    check('stamping deadline is in the deadline register', inRegister);
+
+    await page.goto(`${WEB}/workspace/property`);
+    await page.getByRole('heading', { level: 1, name: 'Property completions' }).waitFor();
+    const row = page.locator('[data-testid="pipeline"] > li', { hasText: 'Bourdillon' });
+    check('pipeline shows the matter and its next deadline', /Next: Searches and due diligence complete/.test(await row.innerText()) && /Due /.test(await row.innerText()), await row.innerText());
+    await shot('11o-property-pipeline');
+    await noOverflow('property pipeline');
+  }
+
   // ---------- add a client party with portal access ----------
   await page.goto(`${matterUrl}?tab=people`);
   await openDetails('Add a party');
@@ -695,6 +736,8 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   {
     // Fee notes go to the CLIENT party only; this portal user is the BUYER.
     await page.waitForLoadState('networkidle');
+    await page.locator('[data-testid="portal-completion"]').waitFor({ timeout: 10000 }).catch(() => {});
+    check('portal shows completion progress', /Deed signed by both sides/.test(await page.locator('[data-testid="portal-completion"]').innerText().catch(() => '')));
     check('buyer party does not see the client\'s fee notes', (await page.locator('[data-testid="portal-fee-notes"]').count()) === 0);
   }
   await shot('20-portal-matter');

@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import { useSession } from '@/lib/client/session';
 import type { Row } from '@/lib/client/types';
 import { PortalFeeNotes } from '@/components/feenotes/PortalFeeNotes';
+import { PortalCompletion } from '@/components/property/PortalCompletion';
 import {
   ALLOWED_UPLOAD_TYPES,
   ActionStatus,
@@ -268,6 +269,7 @@ export default function PortalMatter() {
       </div>
 
       {data.courtDates?.length ? <CourtDates dates={data.courtDates} /> : null}
+      <PortalCompletion matterId={matterId} />
       <PortalFeeNotes matterId={matterId} canUpload={data.canSubmitQuarantinedIntake} />
       {data.clientMoney?.entries.length ? <MoneyHeld money={data.clientMoney} /> : null}
 

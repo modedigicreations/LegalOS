@@ -191,6 +191,37 @@ Open a matter and choose **Evidence & bundles**. You need `vault:upload` to make
   - **Finish bundle** builds the final PDF: cover, index with page ranges, each exhibit stamped "Exhibit C1" with "Page N of M", each s.84 certificate after the first exhibit it covers, and an integrity schedule of SHA-256 fingerprints. The PDF is saved to the Matter Vault as an internal Court process document, and the bundle is locked. To change a finished bundle, start a new one.
 - Every step is written to the audit trail.
 
+## Property completion tracker
+
+Open a property matter and choose **Completion**. Ten steps take the matter from accepted offer to registered title and possession:
+
+1. Offer accepted
+2. Searches done
+3. Contract signed
+4. Price paid
+5. Deed executed
+6. Deed stamped
+7. Consent applied for
+8. Consent granted
+9. Registered
+10. Possession handed over
+
+For each step you can:
+- record the date it was done, with an optional reference, a note for the team, and proof from Documents;
+- mark it **not needed** on this matter, with a reason (for example, no consent on a direct state allocation);
+- reopen it.
+
+You need `matter:update` and `obligation:manage` to record steps. Anyone with `matter:read` can view them.
+
+**Deadlines.** Recording one step starts the clock on the next. Each deadline goes into **Deadlines**, with email reminders 7, 3 and 1 days before it is due. A deadline is met when its step is recorded, and cancelled when the step is reopened or marked not needed.
+- **Deed executed:** stamp it within 30 days (Stamp Duties Act).
+- **Deed stamped:** apply for Governor's consent within 30 days. This is a firm target, not a legal limit, and is labelled as one.
+- **Consent granted:** register the deed within 30 days. Also a firm target.
+
+**Completions page** (`/workspace/property`): every open property matter, showing the next step, progress, the next deadline, and matters with no progress in 30 days. You can filter by overdue, stalled or complete, and by the step each matter is waiting on.
+
+**Client view.** Clients, buyers and sellers with portal access see the steps and their dates on their matter page. They never see your notes, references or proof. Turn this off per matter under **Target date and client view**, where you can also set a target completion date.
+
 ## Password reset
 
 `/forgot-password` emails a single-use link valid for 30 minutes (only its

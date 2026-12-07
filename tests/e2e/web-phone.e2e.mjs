@@ -312,10 +312,23 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await page.goto(`${WEB}/workspace/fee-notes/settings`);
     await page.getByRole('heading', { level: 1, name: 'Fee note settings' }).waitFor();
     await page.getByLabel('The firm is registered for VAT (charge VAT on fees)').check();
-    await page.getByLabel('How to pay', { exact: true }).fill('Zenith Bank, Adeyemi & Co Office Account 1012345678');
     await page.getByRole('button', { name: 'Save settings' }).click();
     await page.locator('.flash', { hasText: 'Fee note settings saved' }).waitFor();
     check('fee note settings saved', true);
+    await openDetails('Add a bank account');
+    await page.getByLabel('Bank', { exact: true }).fill('Zenith Bank');
+    await page.getByLabel('Account name', { exact: true }).fill('Okafor & Bello LP');
+    await page.getByLabel('Account number', { exact: true }).fill('101234567');
+    await page.getByRole('button', { name: 'Save bank account' }).click();
+    await stepUpIfAsked(secret);
+    await page.locator('.notice-error', { hasText: '10 digits' }).waitFor();
+    check('a naira account number must have 10 digits', true);
+    await page.getByLabel('Account number', { exact: true }).fill('1012345678');
+    await page.getByRole('button', { name: 'Save bank account' }).click();
+    await stepUpIfAsked(secret);
+    await page.locator('.flash', { hasText: 'account saved' }).waitFor();
+    check('office bank account saved', /1012345678/.test(await page.locator('[data-testid="office-accounts"]').innerText()));
+    check('Paystack is an optional extra, folded away', (await page.getByText('Optional: card payments with Paystack').count()) === 1);
     await shot('10b-fee-note-settings');
     await noOverflow('fee note settings');
 
@@ -353,6 +366,7 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await page.locator('.list .title a').first().click();
     await page.locator('[data-testid="fee-note-total"]').waitFor();
     check('fee note document shows the total', /201,562\.50/.test(await page.locator('[data-testid="fee-note-total"]').innerText()));
+    check('fee note tells the client where to pay', /1012345678/.test(await page.locator('[data-testid="how-to-pay"]').innerText()));
     check('fee note states the WHT rate correctly', (await page.getByText('Less WHT at 10% on fees').count()) === 1);
     await page.emulateMedia({ media: 'print' });
     check('print view hides the navigation', !(await page.locator('.navbar').first().isVisible().catch(() => false)));
@@ -499,6 +513,60 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await noOverflow('client money firm page');
   }
 
+  // ---------- s.84 certificate and court bundle ----------
+  {
+    await page.goto(`${matterUrl}?tab=evidence`);
+    await page.getByRole('heading', { name: 's.84 certificates' }).waitFor();
+    await openDetails('Prepare a certificate');
+    await page.getByRole('checkbox', { name: /Deed of Assignment/ }).check();
+    await page.getByLabel('Who signs', { exact: true }).fill('Ngozi Okafor');
+    await page.getByLabel('Their position', { exact: true }).fill('Purchaser');
+    await page.getByLabel('Activities the computer was used for', { exact: true }).fill('her personal correspondence and the purchase of 14 Bourdillon Road');
+    await page.getByLabel('Used regularly from', { exact: true }).fill('2026-01-01');
+    await page.getByLabel('Until', { exact: true }).fill('2026-11-30');
+    await page.getByLabel('Devices', { exact: true }).fill('HP EliteBook 840 G8 laptop');
+    await page.getByLabel('How the documents were produced', { exact: true }).fill('typed in Microsoft Word and saved as a text file');
+    await page.getByLabel('Signed at (place)', { exact: true }).fill('Lagos');
+    await shot('11i-s84-form');
+    await noOverflow('s.84 certificate form');
+    await page.getByRole('button', { name: 'Draft certificate' }).click();
+    await page.locator('.flash', { hasText: 'Certificate drafted' }).waitFor();
+    await page.getByRole('button', { name: 'Finalise and lock' }).click();
+    await page.locator('.flash', { hasText: 'Certificate finalised' }).waitFor();
+    check('s.84 certificate finalised', (await page.locator('.badge', { hasText: 'Final' }).count()) >= 1);
+    await page.getByRole('link', { name: /Ngozi Okafor: 1 document/ }).click();
+    const certText = await page.locator('[data-testid="certificate-text"]').innerText();
+    check('certificate cites s.84 and fingerprints the document', /84/.test(certText) && /[0-9a-f]{64}/.test(certText), certText.slice(0, 200));
+    await shot('11j-s84-certificate');
+    await noOverflow('s.84 certificate');
+
+    await page.goto(`${matterUrl}?tab=evidence`);
+    await openDetails('Start a bundle');
+    await page.getByLabel('Bundle title', { exact: true }).fill("Claimant's bundle of documents");
+    await page.getByLabel('Exhibit prefix (optional)', { exact: true }).fill('C');
+    await page.getByRole('button', { name: 'Start bundle' }).click();
+    await page.getByRole('link', { name: 'Add documents to the new bundle' }).click();
+    await page.getByRole('heading', { level: 1, name: "Claimant's bundle of documents" }).waitFor();
+    await openDetails('Add a document');
+    await page.getByLabel('Document', { exact: true }).selectOption({ label: 'Deed of Assignment (draft)' });
+    await page.getByLabel('s.84 certificate', { exact: true }).selectOption({ index: 1 });
+    await page.getByRole('button', { name: 'Add to bundle' }).click();
+    await page.locator('.flash', { hasText: 'Added to the bundle' }).waitFor();
+    check('first exhibit numbered C1', (await page.locator('[data-testid="bundle-items"] strong', { hasText: 'C1' }).count()) === 1);
+    const [draft] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Download draft' }).click()]);
+    check('draft bundle downloads as a PDF', draft.suggestedFilename().endsWith('.pdf'), draft.suggestedFilename());
+    await shot('11k-bundle-draft');
+    await noOverflow('bundle draft');
+    await page.getByRole('button', { name: 'Finish bundle' }).click();
+    await page.locator('.flash', { hasText: 'Bundle finished' }).waitFor();
+    await page.locator('[data-testid="bundle-final"]').waitFor();
+    const [final] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Download PDF' }).click()]);
+    check('final bundle downloads as a PDF', final.suggestedFilename().endsWith('.pdf'), final.suggestedFilename());
+    check('finished bundle cannot be edited', (await page.getByRole('button', { name: 'Remove' }).count()) === 0);
+    await shot('11l-bundle-final');
+    await noOverflow('bundle final');
+  }
+
   // ---------- add a client party with portal access ----------
   await page.goto(`${matterUrl}?tab=people`);
   await openDetails('Add a party');
@@ -511,14 +579,28 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await stepUpIfAsked(secret);
   const partyOk = await page.locator('.title', { hasText: 'Chinedu Eze' }).count();
   check('portal party added', partyOk === 1, partyOk ? '' : await page.locator('.notice-error').first().innerText().catch(() => ''));
+  await page.locator('.title', { hasText: 'Chinedu Eze' }).waitFor();
+  await page.locator('details', { has: page.locator('summary', { hasText: 'Add a party' }) }).evaluate((d) => {
+    d.open = true;
+  });
+  await page.getByLabel('Full name', { exact: true }).fill('Eze Holdings Ltd');
+  await page.getByLabel('Email', { exact: true }).fill('accounts@ezeholdings.ng');
+  await page.getByLabel('Role', { exact: true }).selectOption('CLIENT');
+  await page.getByLabel('Temporary portal password', { exact: false }).fill('ClientPortalPass!2026');
+  await page.getByRole('button', { name: 'Add party' }).click();
+  await stepUpIfAsked(secret);
+  await page.locator('.title', { hasText: 'Eze Holdings Ltd' }).waitFor();
+  check('client party with portal access added', true);
   await shot('12-people');
   await noOverflow('people');
 
   // share the deed with portal parties (party_visibility:grant -> step-up)
   await page.goto(`${matterUrl}?tab=documents`);
-  await openDetails('Sharing');
-  await page.getByLabel('Who can see it', { exact: true }).last().selectOption('ALL_PORTAL_PARTIES');
-  await page.getByRole('button', { name: 'Save sharing' }).click();
+  // The finished court bundle is also in the vault now; share only the deed.
+  const deedCard = page.locator('#vault ~ ul > li').filter({ has: page.locator(':scope > .title', { hasText: 'Deed of Assignment (draft)' }) });
+  await deedCard.locator('summary', { hasText: 'Sharing' }).click();
+  await deedCard.getByLabel('Who can see it', { exact: true }).selectOption('ALL_PORTAL_PARTIES');
+  await deedCard.getByRole('button', { name: 'Save sharing' }).click();
   await stepUpIfAsked(secret);
   await page.locator('.notice-ok', { hasText: 'Sharing updated' }).waitFor({ timeout: 10000 }).catch(() => {});
   check('document shared to portal', (await page.locator('.notice-ok', { hasText: 'Sharing updated' }).count()) === 1);
@@ -627,6 +709,31 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await page.getByRole('button', { name: 'Sign out' }).click();
   await page.waitForURL(/\/login/);
 
+  // ---------- the client pays the fee note by bank transfer ----------
+  {
+    await page.getByRole('button', { name: 'Client portal' }).click();
+    await page.getByLabel('Email', { exact: true }).fill('accounts@ezeholdings.ng');
+    await page.getByLabel('Password', { exact: true }).fill('ClientPortalPass!2026');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.waitForURL('**/portal');
+    await page.getByText('Purchase of 14 Bourdillon Road').click();
+    const list = page.locator('[data-testid="portal-fee-notes"]');
+    await list.waitFor();
+    check('client sees the firm account to pay into', /1012345678/.test(await list.innerText()));
+    check('client is warned about changed bank details', (await page.getByText('never change its bank details').count()) === 1);
+    check('no card button until the firm connects Paystack', (await page.getByRole('button', { name: 'Pay by card instead' }).count()) === 0);
+    await openDetails('I have paid');
+    await page.getByLabel(/^Amount you sent/).fill('82,812.50');
+    await page.getByLabel('Transfer reference (optional)', { exact: true }).fill('NIP-000013261207');
+    await shot('20b-portal-fee-note');
+    await noOverflow('portal fee note');
+    await page.getByRole('button', { name: 'Send to the firm' }).click();
+    await page.locator('.flash', { hasText: 'will check its bank statement' }).waitFor();
+    check('client tells the firm they paid', (await list.getByText('Waiting for the firm to confirm').count()) === 1);
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await page.waitForURL(/\/login/);
+  }
+
   // ---------- back to the firm: MFA login + intake review ----------
   await page.getByRole('button', { name: 'Firm workspace' }).click();
   await page.getByLabel('Email', { exact: true }).fill('ngozi@okaforbello.ng');
@@ -648,6 +755,21 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     (await page.locator('.flash', { hasText: 'Moved into the vault' }).count()) === 1,
   );
   await shot('23-intake-reviewed');
+
+  // ---------- the firm confirms the transfer against its statement ----------
+  {
+    await page.goto(`${WEB}/workspace/fee-notes`);
+    const todo = page.locator('[data-testid="payments-to-confirm"]');
+    await todo.waitFor();
+    check('firm sees the payment to confirm', /82,812\.50/.test(await todo.innerText()));
+    await todo.locator('a').first().click();
+    await page.locator('[data-testid="payment-notice"]').waitFor();
+    await shot('23b-confirm-payment');
+    await noOverflow('confirm payment');
+    await page.getByRole('button', { name: 'Confirm payment' }).click();
+    await page.locator('.flash', { hasText: 'Payment confirmed' }).waitFor();
+    check('confirmed payment settles the cash due', (await page.locator('.badge', { hasText: 'Awaiting WHT credit note' }).count()) >= 1);
+  }
 
   // ---------- workspace switcher ----------
   // A second firm adds Ngozi as a lawyer (existing account, so no new password).

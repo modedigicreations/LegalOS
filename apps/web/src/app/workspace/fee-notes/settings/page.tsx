@@ -2,10 +2,10 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import type { ScaleFee } from '@legalos/contracts';
+import type { OfficeBankAccount, ScaleFee } from '@legalos/contracts';
 import { useSession } from '@/lib/client/session';
 import { useCan } from '@/lib/client/hooks';
-import { ActionStatus, Check, Disclosure, Field, Loading, Notice, formatMoney, toMinor, useAction, useApiQuery } from '@/components/ui';
+import { ActionStatus, Check, Disclosure, Empty, Field, Loading, Notice, formatDate, formatMoney, toMinor, useAction, useApiQuery } from '@/components/ui';
 
 interface Settings {
   prefix: string;
@@ -16,6 +16,8 @@ interface Settings {
   defaultDueDays: number;
   paymentInstructions: string | null;
   scales: ScaleFee[];
+  bankAccounts: OfficeBankAccount[];
+  bankAccountsChangedAt: string | null;
   paystack: { configured: boolean; keyHint: string | null };
 }
 
@@ -82,7 +84,11 @@ function SettingsForm({ s, canManage, onDone }: { s: Settings; canManage: boolea
           <Field label="WHT rate on fees (%)" hint="What company clients deduct. Confirm the current rate with your tax adviser.">
             <input inputMode="decimal" value={wht} onChange={(e) => setWht(e.target.value)} />
           </Field>
-          <Field label="How to pay" className="span-2" hint="Printed on every fee note, e.g. bank name and account number">
+          <Field
+            label="Other payment notes (optional)"
+            className="span-2"
+            hint="Printed under the bank account on every fee note, e.g. cheques payable to the firm, or the firm's address for drafts"
+          >
             <textarea rows={3} maxLength={1000} value={instructions} onChange={(e) => setInstructions(e.target.value)} />
           </Field>
         </div>
@@ -154,6 +160,107 @@ function SettingsForm({ s, canManage, onDone }: { s: Settings; canManage: boolea
         ) : null}
       </fieldset>
     </form>
+  );
+}
+
+/** The firm's office account(s) clients pay fee notes into. */
+function BankAccounts({ s, canChange, onDone }: { s: Settings; canChange: boolean; onDone: () => Promise<void> }) {
+  const { api } = useSession();
+  const action = useAction({ persist: true });
+  const [bank, setBank] = useState('');
+  const [name, setName] = useState('');
+  const [number, setNumber] = useState('');
+  const [currency, setCurrency] = useState('NGN');
+  const save = (accounts: OfficeBankAccount[], done: string) =>
+    action.run(async () => {
+      await api('fee-notes/settings/bank-accounts', { body: { accounts } });
+      await onDone();
+      return done;
+    });
+  return (
+    <>
+      <ActionStatus error={action.error} message={action.message} />
+      {s.bankAccounts.length === 0 ? (
+        <Empty>No bank account yet. Fee notes won&apos;t tell clients where to pay until you add one.</Empty>
+      ) : (
+        <ul className="list" data-testid="office-accounts">
+          {s.bankAccounts.map((a) => (
+            <li key={a.id}>
+              <div className="main">
+                <div className="title">
+                  {a.bankName} · <span className="mono">{a.accountNumber}</span>
+                </div>
+                <div className="meta">
+                  {a.accountName} · {a.currency}
+                </div>
+              </div>
+              {canChange ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-small"
+                  disabled={action.busy}
+                  onClick={() =>
+                    void save(
+                      s.bankAccounts.filter((x) => x.id !== a.id),
+                      `${a.bankName} account removed. Fee notes already issued keep the details they were sent with.`,
+                    )
+                  }
+                >
+                  Remove
+                </button>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+      {s.bankAccountsChangedAt ? <p className="hint">Last changed {formatDate(s.bankAccountsChangedAt)}.</p> : null}
+      {canChange ? (
+        <Disclosure summary="Add a bank account">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const accountNumber = number.replace(/\s+/g, '');
+              let id = `${bank}-${accountNumber.slice(-4)}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+              if (!id) id = `account-${accountNumber.slice(-4)}`;
+              void save(
+                [...s.bankAccounts, { id, bankName: bank.trim(), accountName: name.trim(), accountNumber, currency }],
+                `${bank.trim()} account saved. New fee notes will show it.`,
+              ).then((ok) => {
+                if (ok) {
+                  setBank('');
+                  setName('');
+                  setNumber('');
+                }
+              });
+            }}
+          >
+            <div className="form-grid">
+              <Field label="Bank">
+                <input required minLength={2} maxLength={80} value={bank} onChange={(e) => setBank(e.target.value)} placeholder="e.g. GTBank" />
+              </Field>
+              <Field label="Account name">
+                <input required minLength={2} maxLength={120} value={name} onChange={(e) => setName(e.target.value)} />
+              </Field>
+              <Field label="Account number" hint="10 digits for a naira account">
+                <input required inputMode="numeric" maxLength={34} value={number} onChange={(e) => setNumber(e.target.value)} />
+              </Field>
+              <Field label="Currency">
+                <select value={currency} onChange={(e) => setCurrency(e.target.value)}>
+                  {['NGN', 'USD', 'GBP', 'EUR'].map((c) => (
+                    <option key={c}>{c}</option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <button className="btn btn-small" disabled={action.busy}>
+              Save bank account
+            </button>
+          </form>
+        </Disclosure>
+      ) : (
+        <p className="hint">Only the managing partner can change these.</p>
+      )}
+    </>
   );
 }
 
@@ -231,19 +338,31 @@ export default function FeeNoteSettingsPage() {
             <h2>Billing</h2>
             <SettingsForm s={data} canManage={can('fee:manage')} onDone={reload} />
           </section>
-          <section className="card">
-            <h2>Online payment (Paystack)</h2>
+          <section className="card" aria-labelledby="pay-h">
+            <h2 id="pay-h">Where clients pay</h2>
             <p className="hint">
-              Clients pay fee notes by card, bank transfer or USSD from their portal, straight into the firm&apos;s Paystack
-              account. In Paystack, set the webhook URL to the LegalOS API address followed by{' '}
-              <code style={{ overflowWrap: 'anywhere' }}>/api/v1/webhooks/paystack</code>. Payments are also checked when the
-              client comes back from Paystack.
+              The firm&apos;s office account (not the client account). It is printed on every fee note with the note number to
+              quote. Clients tell you on their portal when they have paid, and you confirm it against your bank statement.
+              Changing these details asks for your authenticator code and is recorded in the audit ledger, because a swapped
+              account number is how fee payments get stolen.
             </p>
-            {can('tenant:manage_security') ? (
-              <PaystackKey s={data} onDone={reload} />
-            ) : (
-              <p>{data.paystack.configured ? `Connected: ${data.paystack.keyHint}.` : 'Not connected. Ask the managing partner.'}</p>
-            )}
+            <BankAccounts s={data} canChange={can('tenant:manage_security')} onDone={reload} />
+          </section>
+          <section className="card">
+            <Disclosure summary={data.paystack.configured ? `Card payments (Paystack): ${data.paystack.keyHint}` : 'Optional: card payments with Paystack'}>
+              <p className="hint">
+                Not needed to get paid. Bank transfer works without it. Paystack adds a &ldquo;Pay by card&rdquo; button to the
+                client portal, but the firm must first open a Paystack business account and pass Paystack&apos;s checks (CAC
+                documents, directors&apos; ID, a settlement account). When that is done, paste the secret key here and set
+                the webhook URL in Paystack to the LegalOS API address followed by{' '}
+                <code style={{ overflowWrap: 'anywhere' }}>/api/v1/webhooks/paystack</code>.
+              </p>
+              {can('tenant:manage_security') ? (
+                <PaystackKey s={data} onDone={reload} />
+              ) : (
+                <p>{data.paystack.configured ? `Connected: ${data.paystack.keyHint}.` : 'Not connected.'}</p>
+              )}
+            </Disclosure>
           </section>
         </>
       ) : null}

@@ -3,12 +3,13 @@
 import Link from 'next/link';
 import { useState } from 'react';
 import { Empty, Field, Loading, Notice, formatMoney, useApiQuery } from '@/components/ui';
-import { day, feeNoteBadge, type FeeNoteView } from '@/components/feenotes/FeeNoteDocument';
+import { day, feeNoteBadge, type FeeNoteView, type PaymentNoticeView } from '@/components/feenotes/FeeNoteDocument';
 
 interface ListData {
   today: string;
   notes: Array<FeeNoteView & { matter: { id: string; referenceCode: string; title: string } }>;
   aged: Array<{ currency: string; current: number; d1_30: number; d31_60: number; d61_90: number; d90plus: number; whtAwaited: number }>;
+  paymentsToConfirm: Array<PaymentNoticeView & { number: string; referenceCode: string; currency: string }>;
 }
 
 const FILTERS = {
@@ -44,6 +45,28 @@ export default function FeeNotesPage() {
       {loading && !data ? <Loading /> : null}
       {data ? (
         <>
+          {data.paymentsToConfirm.length ? (
+            <section className="card card-warn" aria-labelledby="confirm-h">
+              <h2 id="confirm-h">Payments to confirm ({data.paymentsToConfirm.length})</h2>
+              <p className="hint">Clients say they have paid these by transfer. Check the bank statement, then confirm or reject on the matter.</p>
+              <ul className="list" data-testid="payments-to-confirm">
+                {data.paymentsToConfirm.map((x) => (
+                  <li key={x.id}>
+                    <div className="main">
+                      <div className="title">
+                        <Link href={`/workspace/matters/${x.matterId}?tab=fees`}>{x.number}</Link> · {formatMoney(x.amountMinor, x.currency)}
+                      </div>
+                      <div className="meta">
+                        {x.payerName} · paid {day(x.paidOn)}
+                        {x.bankReference ? ` · ${x.bankReference}` : ''} · {x.referenceCode}
+                        {x.hasProof ? ' · receipt sent' : ''}
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
           <section className="card" aria-labelledby="aged-h">
             <h2 id="aged-h">Owed to the firm</h2>
             {data.aged.length === 0 ? <Empty>Nothing owed. Every fee note is paid.</Empty> : null}

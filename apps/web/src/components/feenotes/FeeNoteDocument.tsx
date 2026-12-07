@@ -31,8 +31,67 @@ export interface FeeNoteView {
   firmName: string;
   firmTin: string | null;
   paymentInstructions: string | null;
+  payTo: PayToAccount[];
   notes: string | null;
   cancelledReason: string | null;
+}
+
+export interface PayToAccount {
+  id: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  currency: string;
+}
+
+export interface PaymentNoticeView {
+  id: string;
+  matterId: string;
+  feeNoteId: string;
+  amountMinor: number;
+  paidOn: string;
+  payerName: string;
+  bankReference: string | null;
+  hasProof: boolean;
+  status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+  decisionNote: string | null;
+  createdAt: string;
+  submittedByName?: string;
+}
+
+/** The firm's bank account(s) as printed on the fee note, with the reference to quote. */
+export function HowToPay({ note, copy = false }: { note: FeeNoteView; copy?: boolean }) {
+  if (!note.payTo.length && !note.paymentInstructions) return null;
+  return (
+    <section className="fee-note-pay" data-testid="how-to-pay">
+      <div className="meta">How to pay</div>
+      {note.payTo.map((a) => (
+        <div key={a.id} className="pay-to">
+          <div>
+            <strong>{a.bankName}</strong>
+          </div>
+          <div>{a.accountName}</div>
+          <div className="pay-to-number">
+            <span className="mono">{a.accountNumber}</span>
+            {copy ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-small no-print"
+                onClick={() => void navigator.clipboard?.writeText(a.accountNumber).catch(() => {})}
+                aria-label={`Copy account number ${a.accountNumber}`}
+              >
+                Copy
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ))}
+      {note.paymentInstructions ? <div style={{ whiteSpace: 'pre-line' }}>{note.paymentInstructions}</div> : null}
+      <div>
+        Quote <strong>{note.number}</strong> as the transfer narration.
+      </div>
+    </section>
+  );
 }
 
 export interface FeeNoteDoc {
@@ -207,13 +266,7 @@ export function FeeNoteDocument({ doc }: { doc: FeeNoteDoc }) {
         </section>
       ) : null}
 
-      {n.paymentInstructions ? (
-        <section className="fee-note-pay">
-          <div className="meta">How to pay</div>
-          <div style={{ whiteSpace: 'pre-line' }}>{n.paymentInstructions}</div>
-          <div className="meta">Please quote {n.number}.</div>
-        </section>
-      ) : null}
+      {n.status !== 'PAID' && n.status !== 'CANCELLED' ? <HowToPay note={n} /> : null}
       {n.notes ? <p style={{ whiteSpace: 'pre-line' }}>{n.notes}</p> : null}
     </article>
   );

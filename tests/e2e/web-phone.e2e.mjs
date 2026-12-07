@@ -608,6 +608,60 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await noOverflow('property pipeline');
   }
 
+  // ---------- CAC secretarial ----------
+  {
+    const year = Number(new Date(Date.now() + 3600_000).toISOString().slice(0, 4));
+    const box = (summary) => page.locator('details', { has: page.locator(':scope > summary', { hasText: summary }) });
+    await page.goto(`${contractsMatterUrl}?tab=cac`);
+    await box('Add a company').locator('summary').click();
+    const add = box('Add a company');
+    await add.getByLabel('Type', { exact: true }).selectOption('PRIVATE_COMPANY');
+    await add.getByLabel('Registered name', { exact: true }).fill('Ikoyi Estates FM Ltd');
+    await add.getByLabel('CAC number', { exact: true }).fill('RC 1456789');
+    await add.getByLabel('Date of registration', { exact: true }).fill('2019-03-04');
+    await add.getByLabel('Registered address', { exact: true }).fill('2 Alexander Avenue, Ikoyi, Lagos');
+    await add.getByLabel('Last annual return filed for (year, optional)').fill(String(year - 1));
+    await shot('11p-cac-add');
+    await noOverflow('cac add company');
+    await add.getByRole('button', { name: 'Add', exact: true }).click();
+    const added = await page.locator('.flash', { hasText: 'Ikoyi Estates FM Ltd added' }).innerText({ timeout: 10000 }).catch(() => '');
+    check('adding a company schedules the annual return and AGM', added.includes(`Annual return ${year}`) && added.includes('Annual general meeting'), added);
+    const entity = page.locator('[data-testid="cac-entity"]', { hasText: 'Ikoyi Estates FM Ltd' });
+    await entity.waitFor();
+
+    const reg = entity.locator('details', { has: page.locator(':scope > summary', { hasText: 'Add to a register' }) });
+    await reg.locator('summary').click();
+    await reg.getByLabel('Full name (or company name)').fill('Bola Adewale');
+    await reg.getByLabel('Date appointed or became a member').fill('2019-03-04');
+    await reg.getByRole('button', { name: 'Add to register' }).click();
+    await page.locator('.flash', { hasText: 'Bola Adewale added to the register' }).waitFor();
+    await reg.getByLabel('Full name (or company name)').fill('Ngozi Eze');
+    await reg.getByLabel('Date appointed or became a member').fill(new Date(Date.now() + 3600_000 - 3 * 86_400_000).toISOString().slice(0, 10));
+    await reg.getByRole('button', { name: 'Add to register' }).click();
+    const dirFlash = await page.locator('.flash', { hasText: 'Ngozi Eze added to the register' }).innerText({ timeout: 10000 }).catch(() => '');
+    check('a new director creates a 14-day change filing', /Notice of change of directors: Ngozi Eze became director by/.test(dirFlash), dirFlash);
+    check('register lists both directors', /Bola Adewale[\s\S]*Ngozi Eze/.test(await entity.locator('[data-testid="cac-register"]').innerText()));
+
+    const ar = entity.locator('[data-testid="cac-filings"] details', { has: page.locator(':scope > summary', { hasText: `Update: Annual return ${year}` }) });
+    await ar.locator('summary').click();
+    await ar.getByLabel('Date filed').fill(new Date(Date.now() + 3600_000 - 86_400_000).toISOString().slice(0, 10));
+    await ar.getByLabel('CAC reference (optional)').fill('CAC/AR/2026/55120');
+    await shot('11q-cac-file');
+    await noOverflow('cac filing form');
+    await ar.getByRole('button', { name: 'Save' }).click();
+    const filed = await page.locator('.flash', { hasText: `Annual return ${year} recorded as filed` }).innerText({ timeout: 10000 }).catch(() => '');
+    check('filing the annual return schedules next year', filed.includes(`Annual return ${year + 1}`), filed);
+    await shot('11r-cac-tab');
+    await noOverflow('cac tab');
+
+    await page.goto(`${WEB}/workspace/cac`);
+    await page.getByRole('heading', { level: 1, name: 'Company secretarial' }).waitFor();
+    const row = page.locator('[data-testid="cac-entities"] > li', { hasText: 'Ikoyi Estates FM Ltd' });
+    check('firm page lists the company and its next filing', /RC 1456789/.test(await row.innerText()) && /Next: /.test(await row.innerText()), await row.innerText());
+    await shot('11s-cac-overview');
+    await noOverflow('cac overview');
+  }
+
   // ---------- add a client party with portal access ----------
   await page.goto(`${matterUrl}?tab=people`);
   await openDetails('Add a party');

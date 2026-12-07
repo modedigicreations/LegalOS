@@ -7,6 +7,7 @@ import {
   LEGALOS_CLIENT_MONEY_SQL,
   LEGALOS_EVIDENCE_SQL,
   LEGALOS_PROPERTY_SQL,
+  LEGALOS_CAC_SQL,
   LEGALOS_APP_ROLE_GRANTS_SQL,
   LEGALOS_CONTRACTS_SQL,
   LEGALOS_PLATFORM_SQL,
@@ -26,6 +27,7 @@ export {
   LEGALOS_CLIENT_MONEY_SQL,
   LEGALOS_EVIDENCE_SQL,
   LEGALOS_PROPERTY_SQL,
+  LEGALOS_CAC_SQL,
   LEGALOS_APP_ROLE_GRANTS_SQL,
   buildAppRoleGrantsSql,
 };
@@ -67,6 +69,7 @@ export async function runMigrations(adminPool: Pool): Promise<void> {
     await client.query(LEGALOS_CLIENT_MONEY_SQL);
     await client.query(LEGALOS_EVIDENCE_SQL);
     await client.query(LEGALOS_PROPERTY_SQL);
+    await client.query(LEGALOS_CAC_SQL);
     await client.query(buildAppRoleGrantsSql(resolveAppRolePassword()));
     await client.query('COMMIT');
   } catch (err) {

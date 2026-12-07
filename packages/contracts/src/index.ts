@@ -894,3 +894,4 @@ export * from './client-money.js';
 export * from './fee-notes.js';
 export * from './evidence.js';
 export * from './property.js';
+export * from './cac.js';

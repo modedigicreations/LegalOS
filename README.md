@@ -222,6 +222,33 @@ You need `matter:update` and `obligation:manage` to record steps. Anyone with `m
 
 **Client view.** Portal parties see the steps and their dates on their matter page. They never see your notes, references or proof. By default the client and the buyer see it; the seller (usually the other side on a purchase) only if you tick it. Change this, or turn sharing off, per matter under **Target date and client view**, where you can also set a target completion date.
 
+
+## Company secretarial (CAC)
+
+Open a compliance or contracts matter and choose **Company secretarial**. Add the client's private or public company, company limited by guarantee, business name or incorporated trustees, with:
+- its CAC number (RC, BN or IT);
+- its date of registration and registered address;
+- optionally, the last annual return filed and the date of the last AGM.
+
+**Filings LegalOS schedules.** Every filing that is due is also an obligation of type FILING, due at 16:00 Lagos time. It appears in Deadlines and sends email reminders 30, 14, 7 and 1 days before it is due.
+- **Annual return:** due on the anniversary of registration, starting the year after registration. Recording one as filed (or not needed) schedules the next year's.
+- **AGM (companies not marked exempt):** due 18 months after incorporation, then no more than 15 months after the last one (CAMA 2020).
+- **Change filings:** a new or departing director, secretary or person with significant control, an allotment or transfer of shares, or a new registered address each adds a filing, due 14 days after the change (15 for a return of allotment). Where a period is the usual practice rather than a statutory rule, the screen says so. Any due date can be changed.
+
+**Registers.** The registers of directors, secretary, shareholders, persons with significant control, proprietors or partners, and trustees keep their history:
+- People who leave stay on the register with the date and reason.
+- An entry can only be closed, never rewritten. The database blocks any other change.
+- Rows are never deleted.
+- A company cannot lose its last director (or, for a Plc, go below two) until a replacement is added.
+- A company can have only one current secretary.
+
+**Status.** Marking a company struck off or wound up closes everything still due.
+
+**Who sees what.**
+- The firm-wide **Company secretarial** page lists every company, its next filing and what is overdue or due in the next 90 days.
+- If sharing is on, the client sees each filing's title, due date and whether it has been filed. They never see notes, CAC references or the registers.
+- You need `matter:update` and `obligation:manage` to make changes. Anyone with `matter:read` can view.
+
 ## Password reset
 
 `/forgot-password` emails a single-use link valid for 30 minutes (only its

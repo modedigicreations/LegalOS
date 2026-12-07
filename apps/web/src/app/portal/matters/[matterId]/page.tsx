@@ -7,6 +7,7 @@ import { useSession } from '@/lib/client/session';
 import type { Row } from '@/lib/client/types';
 import { PortalFeeNotes } from '@/components/feenotes/PortalFeeNotes';
 import { PortalCompletion } from '@/components/property/PortalCompletion';
+import { PortalCac } from '@/components/cac/PortalCac';
 import {
   ALLOWED_UPLOAD_TYPES,
   ActionStatus,
@@ -270,6 +271,7 @@ export default function PortalMatter() {
 
       {data.courtDates?.length ? <CourtDates dates={data.courtDates} /> : null}
       <PortalCompletion matterId={matterId} />
+      <PortalCac matterId={matterId} />
       <PortalFeeNotes matterId={matterId} canUpload={data.canSubmitQuarantinedIntake} />
       {data.clientMoney?.entries.length ? <MoneyHeld money={data.clientMoney} /> : null}
 

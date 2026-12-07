@@ -722,12 +722,98 @@ export class SignedWebhookNotificationTransport implements NotificationTransport
   }
 }
 
+/**
+ * Email through Resend (https://resend.com/docs/api-reference/emails/send-email).
+ * The plain-text body is also rendered as simple, escaped HTML.
+ * Env values pasted with surrounding quotes ("Name <a@b.c>") are unwrapped.
+ */
+export class ResendEmailTransport implements NotificationTransport {
+  readonly name = 'resend';
+  private readonly from: string;
+  private readonly replyTo?: string;
+
+  constructor(
+    private readonly opts: { apiKey: string; from: string; replyTo?: string; baseUrl?: string; fetchImpl?: FetchLike },
+  ) {
+    this.from = unquote(opts.from);
+    this.replyTo = opts.replyTo ? unquote(opts.replyTo) : undefined;
+    if (!/^(?:[^<>@]+<[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/.test(this.from)) {
+      throw new Error('EMAIL_FROM must look like "LegalOS <noreply@your-domain>" or noreply@your-domain.');
+    }
+  }
+
+  async send(message: OutboundNotification): Promise<{ providerMessageId: string }> {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(message.to.trim())) throw new Error('RESEND_INVALID_RECIPIENT');
+    const fetchImpl = this.opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const res = await fetchImpl(`${(this.opts.baseUrl ?? 'https://api.resend.com').replace(/\/+$/, '')}/emails`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${unquote(this.opts.apiKey)}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': message.idempotencyKey.slice(0, 256),
+      },
+      body: JSON.stringify({
+        from: this.from,
+        to: [message.to.trim()],
+        subject: message.subject,
+        text: message.body,
+        html: renderEmailHtml(message.subject, message.body),
+        ...(this.replyTo ? { reply_to: this.replyTo } : {}),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      const json = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(`RESEND_HTTP_${res.status}${json.message ? `: ${json.message}` : ''}`);
+    }
+    const json = (await res.json().catch(() => ({}))) as { id?: string };
+    return { providerMessageId: json.id ? String(json.id) : `resend-${message.idempotencyKey.slice(0, 24)}` };
+  }
+}
+
+function unquote(value: string): string {
+  let v = value.trim();
+  while (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** Plain text to a minimal, email-client-safe HTML page. URLs on their own line become links. */
+export function renderEmailHtml(subject: string, body: string): string {
+  const paragraphs = body
+    .replace(/\r\n?/g, '\n')
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      if (/^https:\/\/\S+$/.test(p)) {
+        const url = escapeHtml(p);
+        return `<p style="margin:20px 0;"><a href="${url}" style="display:inline-block;background:#1d4ed8;color:#ffffff;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:8px;">Open link</a></p><p style="margin:0 0 14px;font-size:12px;color:#64748b;word-break:break-all;">${url}</p>`;
+      }
+      return `<p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#1e293b;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`;
+    })
+    .join('');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(subject)}</title></head><body style="margin:0;padding:0;background:#f1f5f9;font-family:Arial,Helvetica,sans-serif;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:24px 12px;"><tr><td align="center"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:12px;"><tr><td style="background:#0f172a;color:#ffffff;padding:18px 24px;font-size:18px;font-weight:700;border-radius:12px 12px 0 0;">LegalOS</td></tr><tr><td style="padding:24px;"><h1 style="margin:0 0 16px;font-size:19px;color:#0f172a;">${escapeHtml(subject)}</h1>${paragraphs}</td></tr><tr><td style="padding:16px 24px 22px;font-size:12px;line-height:1.5;color:#94a3b8;border-top:1px solid #e2e8f0;">LegalOS: A product of MODE Digital Creations Limited. LegalOS staff will never ask for your password or authenticator code.</td></tr></table></td></tr></table></body></html>`;
+}
+
 /** Routes each message to the transport configured for its channel. */
 export class PluggableNotificationDispatcher {
   private readonly log: DispatchedReminderRecord[] = [];
   private readonly transports: Record<ReminderChannel, NotificationTransport>;
+  private readonly configured: ReadonlySet<ReminderChannel>;
 
   constructor(transports: Partial<Record<ReminderChannel, NotificationTransport>> = {}) {
+    this.configured = new Set(Object.keys(transports) as ReminderChannel[]);
     const fallback = new InMemoryNotificationTransport();
     this.transports = {
       EMAIL: transports.EMAIL ?? fallback,
@@ -736,7 +822,11 @@ export class PluggableNotificationDispatcher {
     };
   }
 
-  /** Builds transports from env: TERMII_API_KEY / TERMII_SENDER_ID, NOTIFY_EMAIL_WEBHOOK_URL / _SECRET. */
+  /**
+   * Builds transports from env: TERMII_API_KEY / TERMII_SENDER_ID for SMS and
+   * WhatsApp; RESEND_API_KEY / EMAIL_FROM (EMAIL_REPLY_TO optional) for email,
+   * or NOTIFY_EMAIL_WEBHOOK_URL / _SECRET when Resend isn't set.
+   */
   static fromEnv(env: Record<string, string | undefined>): PluggableNotificationDispatcher {
     const t: Partial<Record<ReminderChannel, NotificationTransport>> = {};
     if (env.TERMII_API_KEY && env.TERMII_SENDER_ID) {
@@ -754,13 +844,25 @@ export class PluggableNotificationDispatcher {
         baseUrl: base,
       });
     }
-    if (env.NOTIFY_EMAIL_WEBHOOK_URL && env.NOTIFY_EMAIL_WEBHOOK_SECRET) {
+    if (env.RESEND_API_KEY?.trim() && env.EMAIL_FROM?.trim()) {
+      t.EMAIL = new ResendEmailTransport({
+        apiKey: env.RESEND_API_KEY,
+        from: env.EMAIL_FROM,
+        replyTo: env.EMAIL_REPLY_TO?.trim() || undefined,
+        baseUrl: env.RESEND_API_URL?.trim() || undefined,
+      });
+    } else if (env.NOTIFY_EMAIL_WEBHOOK_URL && env.NOTIFY_EMAIL_WEBHOOK_SECRET) {
       t.EMAIL = new SignedWebhookNotificationTransport({
         url: env.NOTIFY_EMAIL_WEBHOOK_URL,
         secret: env.NOTIFY_EMAIL_WEBHOOK_SECRET,
       });
     }
     return new PluggableNotificationDispatcher(t);
+  }
+
+  /** True when a real provider (not the in-memory fallback) handles this channel. */
+  isConfigured(channel: ReminderChannel): boolean {
+    return this.configured.has(channel);
   }
 
   transportFor(channel: ReminderChannel): NotificationTransport {

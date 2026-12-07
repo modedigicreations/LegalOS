@@ -160,6 +160,20 @@ try {
   check('sign-in page links back to the landing page', true);
   await page.goto(`${WEB}/login`);
   await noOverflow('login');
+  // ---------- forgot / reset password ----------
+  await page.getByRole('link', { name: 'Forgot your password?' }).click();
+  await page.getByRole('heading', { level: 1, name: 'Reset your password' }).waitFor();
+  await noOverflow('forgot password');
+  await page.getByLabel('Email', { exact: true }).fill('nobody@example.ng');
+  await page.getByRole('button', { name: 'Email me a reset link' }).click();
+  await page.locator('.notice-ok', { hasText: 'If an account exists for that email' }).waitFor();
+  check('forgot password gives the same answer for unknown emails', true);
+  await shot('01b-forgot-password');
+  await page.goto(`${WEB}/reset-password#token=${'x'.repeat(43)}`);
+  await page.getByText('This reset link has expired or was already used.').waitFor();
+  check('reset page rejects an unknown link', !page.url().includes('token='), page.url());
+  await noOverflow('reset password');
+  await page.goto(`${WEB}/login`);
   await page.getByRole('link', { name: 'Create a workspace' }).click();
   await page.getByLabel('Firm or business name', { exact: true }).fill('Okafor & Bello LP');
   await page.getByLabel('Contracts', { exact: true }).check();
@@ -579,11 +593,51 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     'platform reinstates the workspace',
     await okafor.locator('.badge-ok', { hasText: 'Active' }).waitFor({ timeout: 10000 }).then(() => true, () => false),
   );
+  // ---------- platform announcements ----------
+  const annTitle = 'Scheduled maintenance on Sunday';
+  await page.getByRole('link', { name: 'Announcements' }).first().click();
+  await page.getByRole('heading', { name: 'Post an announcement' }).waitFor();
+  await page.getByLabel('Title', { exact: true }).fill(annTitle);
+  await page.getByLabel('Message', { exact: true }).fill('LegalOS will be unavailable from 2am to 3am on Sunday while we upgrade the servers.');
+  await page.getByLabel('Send to', { exact: true }).selectOption('STAFF');
+  await page.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(platformSecret, 'stepup'));
+  await shot('30-platform-announcement');
+  await noOverflow('platform announcements');
+  await page.getByRole('button', { name: /^Post to \d+ (person|people)$/ }).click();
+  await page.locator('.notice-ok', { hasText: 'Posted to' }).waitFor();
+  check(
+    'platform admin posts an announcement',
+    await page.getByRole('button', { name: `Withdraw ${annTitle}` }).waitFor({ timeout: 10000 }).then(() => true, () => false),
+  );
+  await shot('30b-platform-announcement-posted');
   await page.goto(`${WEB}/workspace`);
   await page.waitForURL('**/platform');
   check('platform admin is kept out of workspace screens', true);
   await page.getByRole('button', { name: 'Sign out' }).click();
   await page.waitForURL(/\/login\?mode=platform/);
+
+  // Staff see it as a banner after sign-in and can dismiss it.
+  await page.getByRole('link', { name: 'Back to firm and client sign-in' }).click();
+  await page.getByRole('button', { name: 'Firm workspace' }).click();
+  await page.getByLabel('Email', { exact: true }).fill('ngozi@okaforbello.ng');
+  await page.getByLabel('Password', { exact: true }).fill('ManagingPartner!2026');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(secret, 'login'));
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.waitForURL('**/workspace');
+  const banner = page.locator('[data-testid="announcement"]', { hasText: annTitle });
+  await banner.waitFor();
+  check('staff see the announcement banner', true);
+  await shot('31-announcement-banner');
+  await noOverflow('announcement banner');
+  await page.getByRole('button', { name: `Dismiss: ${annTitle}` }).click();
+  await banner.waitFor({ state: 'detached' });
+  await page.reload();
+  await page.locator('.brand small', { hasText: 'Okafor & Bello LP' }).waitFor();
+  await page.waitForTimeout(1500);
+  check('a dismissed announcement stays dismissed', (await banner.count()) === 0);
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForURL(/\/login/);
 } catch (err) {
   check('run completed', false, String(err?.stack ?? err).slice(0, 600));
   await shot('zz-failure').catch(() => {});

@@ -131,6 +131,9 @@ function LoginForm() {
         <button type="submit" className="btn" disabled={busy} style={{ inlineSize: '100%' }}>
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
+        <p className="hint" style={{ marginBlockStart: '0.75rem' }}>
+          <Link href="/forgot-password">Forgot your password?</Link>
+        </p>
       </form>
       {mode === 'WORKSPACE' ? (
         <p>

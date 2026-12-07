@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import { homeFor, useSession, type SessionMode } from '@/lib/client/session';
+import { AnnouncementBanner } from './AnnouncementBanner';
 import { FlashArea, Loading, useApiQuery } from './ui';
 
 const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
@@ -21,6 +22,7 @@ const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
   ],
   PLATFORM: [
     { href: '/platform', label: 'Workspaces' },
+    { href: '/platform/announcements', label: 'Announcements' },
     { href: '/platform/account', label: 'Security' },
   ],
 };
@@ -148,6 +150,7 @@ export function Shell({ mode, children }: { mode: SessionMode; children: ReactNo
       {/* Keyed by workspace so a switch remounts the page and reloads its data. */}
       <FlashArea resetKey={pathname}>
         <main id="main" className="page" key={profile.tenant?.id ?? mode}>
+          {mode === 'WORKSPACE' || mode === 'PORTAL' ? <AnnouncementBanner mode={mode} /> : null}
           {children}
         </main>
       </FlashArea>

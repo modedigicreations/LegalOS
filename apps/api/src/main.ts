@@ -17,6 +17,8 @@ export async function createLegalOsApp(): Promise<NestExpressApplication> {
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger: ['error', 'warn', 'log'],
+    // Keeps the exact request bytes so the Paystack webhook signature can be checked.
+    rawBody: true,
   });
 
   // Behind the web app's server-side proxy every request arrives from the web

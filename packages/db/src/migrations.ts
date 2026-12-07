@@ -989,6 +989,11 @@ REVOKE DELETE ON court_hearings FROM legalos_app;
 REVOKE DELETE ON client_money_entries FROM legalos_app;
 REVOKE DELETE ON client_bank_accounts FROM legalos_app;
 REVOKE UPDATE, DELETE ON client_money_reconciliations FROM legalos_app;
+-- Fee notes are cancelled, never deleted; payments are reversed, never edited
+REVOKE DELETE ON fee_notes FROM legalos_app;
+REVOKE DELETE ON fee_note_lines FROM legalos_app;
+REVOKE UPDATE, DELETE ON fee_note_payments FROM legalos_app;
+REVOKE DELETE ON fee_note_paystack_attempts FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -1611,6 +1616,255 @@ CREATE POLICY court_non_working_days_tenant ON court_non_working_days
 `;
 
 // ============================================================================
+// FEE NOTES
+// Numbered bills built from fee entries, with VAT, expected withholding tax,
+// payments (manual, from client money, or Paystack) and an append-only
+// payment ledger. Runs before the client money SQL, which links to it.
+// ============================================================================
+export const LEGALOS_FEE_NOTES_SQL = `
+CREATE TABLE IF NOT EXISTS fee_note_settings (
+  tenant_id uuid PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  prefix text NOT NULL DEFAULT 'FN/' CHECK (prefix ~ '^[A-Z0-9/-]{1,12}$'),
+  seq_year integer NOT NULL DEFAULT 0,
+  next_seq integer NOT NULL DEFAULT 1 CHECK (next_seq >= 1),
+  vat_registered boolean NOT NULL DEFAULT false,
+  vat_rate_bp integer NOT NULL DEFAULT 750 CHECK (vat_rate_bp BETWEEN 0 AND 5000),
+  tin text,
+  wht_rate_bp integer NOT NULL DEFAULT 1000 CHECK (wht_rate_bp BETWEEN 0 AND 5000),
+  default_due_days integer NOT NULL DEFAULT 14 CHECK (default_due_days BETWEEN 0 AND 120),
+  payment_instructions text,
+  scales jsonb NOT NULL DEFAULT '[]'::jsonb,
+  paystack_secret_enc text,
+  paystack_key_hint text,
+  updated_by_user_id uuid REFERENCES users(id),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS fee_notes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  number text NOT NULL,
+  status text NOT NULL DEFAULT 'ISSUED' CHECK (status IN ('ISSUED','PART_PAID','AWAITING_WHT_CREDIT','PAID','CANCELLED')),
+  bill_to_name text NOT NULL CHECK (char_length(bill_to_name) BETWEEN 2 AND 200),
+  bill_to_address text,
+  bill_to_email text,
+  bill_to_type text NOT NULL CHECK (bill_to_type IN ('INDIVIDUAL','COMPANY','GOVERNMENT')),
+  issue_date date NOT NULL,
+  due_date date NOT NULL CHECK (due_date >= issue_date),
+  currency text NOT NULL,
+  fees_minor bigint NOT NULL CHECK (fees_minor >= 0),
+  disbursements_minor bigint NOT NULL CHECK (disbursements_minor >= 0),
+  vat_rate_bp integer NOT NULL,
+  vat_minor bigint NOT NULL CHECK (vat_minor >= 0),
+  wht_rate_bp integer NOT NULL,
+  wht_minor bigint NOT NULL CHECK (wht_minor >= 0 AND wht_minor <= fees_minor),
+  total_minor bigint NOT NULL CHECK (total_minor > 0),
+  paid_cash_minor bigint NOT NULL DEFAULT 0 CHECK (paid_cash_minor >= 0),
+  wht_credited_minor bigint NOT NULL DEFAULT 0 CHECK (wht_credited_minor >= 0 AND wht_credited_minor <= wht_minor),
+  firm_name text NOT NULL,
+  firm_tin text,
+  payment_instructions text,
+  notes text,
+  share_with_client boolean NOT NULL DEFAULT true,
+  issued_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  paid_at timestamptz,
+  cancelled_reason text,
+  cancelled_by_user_id uuid REFERENCES users(id),
+  cancelled_at timestamptz,
+  UNIQUE (tenant_id, number),
+  CHECK (total_minor = fees_minor + disbursements_minor + vat_minor),
+  CHECK (paid_cash_minor + wht_credited_minor <= total_minor),
+  CHECK ((status = 'CANCELLED') = (cancelled_at IS NOT NULL)),
+  CHECK (status <> 'CANCELLED' OR (paid_cash_minor = 0 AND wht_credited_minor = 0))
+);
+CREATE INDEX IF NOT EXISTS fee_notes_matter_idx ON fee_notes (matter_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS fee_notes_open_idx ON fee_notes (tenant_id, due_date) WHERE status IN ('ISSUED','PART_PAID','AWAITING_WHT_CREDIT');
+
+CREATE TABLE IF NOT EXISTS fee_note_lines (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  fee_note_id uuid NOT NULL REFERENCES fee_notes(id) ON DELETE CASCADE,
+  fee_entry_id uuid NOT NULL REFERENCES fee_entries(id),
+  kind text NOT NULL CHECK (kind IN ('FEE','DISBURSEMENT')),
+  description text NOT NULL,
+  work_date date NOT NULL,
+  amount_minor bigint NOT NULL CHECK (amount_minor >= 0),
+  active boolean NOT NULL DEFAULT true
+);
+-- A fee entry can be on only one live fee note.
+CREATE UNIQUE INDEX IF NOT EXISTS fee_note_lines_entry_active_idx ON fee_note_lines (fee_entry_id) WHERE active;
+CREATE INDEX IF NOT EXISTS fee_note_lines_note_idx ON fee_note_lines (fee_note_id);
+
+CREATE TABLE IF NOT EXISTS fee_note_payments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  fee_note_id uuid NOT NULL REFERENCES fee_notes(id) ON DELETE CASCADE,
+  method text NOT NULL CHECK (method IN ('BANK_TRANSFER','CHEQUE','CASH','POS','WHT_CREDIT_NOTE','CLIENT_ACCOUNT','PAYSTACK')),
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  received_on date NOT NULL,
+  reference text NOT NULL,
+  evidence_document_version_id uuid REFERENCES document_versions(id),
+  client_money_entry_id uuid UNIQUE,
+  paystack_reference text UNIQUE,
+  reversal_of_id uuid UNIQUE REFERENCES fee_note_payments(id),
+  reason text,
+  recorded_by_user_id uuid REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((method = 'CLIENT_ACCOUNT') = (client_money_entry_id IS NOT NULL) OR reversal_of_id IS NOT NULL),
+  CHECK ((method = 'PAYSTACK') = (paystack_reference IS NOT NULL) OR reversal_of_id IS NOT NULL),
+  CHECK (reversal_of_id IS NULL OR char_length(coalesce(reason, '')) >= 5),
+  CHECK (recorded_by_user_id IS NOT NULL OR method = 'PAYSTACK')
+);
+CREATE INDEX IF NOT EXISTS fee_note_payments_note_idx ON fee_note_payments (fee_note_id);
+
+CREATE TABLE IF NOT EXISTS fee_note_paystack_attempts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  fee_note_id uuid NOT NULL REFERENCES fee_notes(id) ON DELETE CASCADE,
+  reference text NOT NULL UNIQUE,
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  currency text NOT NULL,
+  portal_user_id uuid NOT NULL,
+  status text NOT NULL DEFAULT 'INITIALIZED' CHECK (status IN ('INITIALIZED','SUCCESS','FAILED')),
+  paid_minor bigint,
+  unapplied_minor bigint NOT NULL DEFAULT 0 CHECK (unapplied_minor >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz
+);
+
+-- The fee note itself is fixed once issued; only its payment position,
+-- status and cancellation are recorded afterwards.
+CREATE OR REPLACE FUNCTION fee_notes_guard_update() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF (NEW.tenant_id, NEW.matter_id, NEW.number, NEW.bill_to_name, NEW.bill_to_address, NEW.bill_to_email,
+      NEW.bill_to_type, NEW.issue_date, NEW.due_date, NEW.currency, NEW.fees_minor, NEW.disbursements_minor,
+      NEW.vat_rate_bp, NEW.vat_minor, NEW.wht_rate_bp, NEW.wht_minor, NEW.total_minor, NEW.firm_name, NEW.firm_tin,
+      NEW.payment_instructions, NEW.notes, NEW.issued_by_user_id, NEW.created_at)
+     IS DISTINCT FROM
+     (OLD.tenant_id, OLD.matter_id, OLD.number, OLD.bill_to_name, OLD.bill_to_address, OLD.bill_to_email,
+      OLD.bill_to_type, OLD.issue_date, OLD.due_date, OLD.currency, OLD.fees_minor, OLD.disbursements_minor,
+      OLD.vat_rate_bp, OLD.vat_minor, OLD.wht_rate_bp, OLD.wht_minor, OLD.total_minor, OLD.firm_name, OLD.firm_tin,
+      OLD.payment_instructions, OLD.notes, OLD.issued_by_user_id, OLD.created_at) THEN
+    RAISE EXCEPTION 'FEE_NOTE_IMMUTABLE: an issued fee note cannot be edited; cancel it and issue a new one'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF OLD.status IN ('PAID','CANCELLED') AND NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'FEE_NOTE_FINAL: a % fee note cannot change', OLD.status USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS fee_notes_guard_update_trg ON fee_notes;
+CREATE TRIGGER fee_notes_guard_update_trg BEFORE UPDATE ON fee_notes
+  FOR EACH ROW EXECUTE FUNCTION fee_notes_guard_update();
+
+-- Lines are a snapshot; the only change is retiring them when a note is cancelled.
+CREATE OR REPLACE FUNCTION fee_note_lines_guard_update() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF NOT (OLD.active AND NOT NEW.active)
+     OR (NEW.fee_note_id, NEW.fee_entry_id, NEW.kind, NEW.description, NEW.work_date, NEW.amount_minor)
+        IS DISTINCT FROM (OLD.fee_note_id, OLD.fee_entry_id, OLD.kind, OLD.description, OLD.work_date, OLD.amount_minor) THEN
+    RAISE EXCEPTION 'FEE_NOTE_IMMUTABLE: fee note lines cannot be edited' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS fee_note_lines_guard_update_trg ON fee_note_lines;
+CREATE TRIGGER fee_note_lines_guard_update_trg BEFORE UPDATE ON fee_note_lines
+  FOR EACH ROW EXECUTE FUNCTION fee_note_lines_guard_update();
+
+-- Paystack calls back with only a transaction reference. This maps it to the
+-- firm so the webhook can switch into that firm's context; nothing else leaks.
+CREATE OR REPLACE FUNCTION legalos_paystack_attempt_tenant(p_reference text) RETURNS uuid
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $fn$
+  SELECT tenant_id FROM fee_note_paystack_attempts WHERE reference = p_reference
+$fn$;
+REVOKE ALL ON FUNCTION legalos_paystack_attempt_tenant(text) FROM PUBLIC;
+
+ALTER TABLE fee_note_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fee_note_settings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS fee_note_settings_tenant ON fee_note_settings;
+CREATE POLICY fee_note_settings_tenant ON fee_note_settings
+  FOR ALL USING (app_mode() IN ('WORKSPACE','SYSTEM') AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+ALTER TABLE fee_notes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fee_notes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS fee_notes_workspace ON fee_notes;
+CREATE POLICY fee_notes_workspace ON fee_notes
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  );
+DROP POLICY IF EXISTS fee_notes_portal ON fee_notes;
+CREATE POLICY fee_notes_portal ON fee_notes
+  FOR SELECT USING (
+    share_with_client = true
+    AND status <> 'CANCELLED'
+    AND can_portal_view_item(matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT'])
+  );
+
+ALTER TABLE fee_note_lines ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fee_note_lines FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS fee_note_lines_workspace ON fee_note_lines;
+CREATE POLICY fee_note_lines_workspace ON fee_note_lines
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS fee_note_lines_portal ON fee_note_lines;
+CREATE POLICY fee_note_lines_portal ON fee_note_lines
+  FOR SELECT USING (app_mode() = 'PORTAL' AND EXISTS (SELECT 1 FROM fee_notes n WHERE n.id = fee_note_id));
+
+ALTER TABLE fee_note_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fee_note_payments FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS fee_note_payments_workspace ON fee_note_payments;
+CREATE POLICY fee_note_payments_workspace ON fee_note_payments
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id() AND method = 'PAYSTACK')
+  );
+DROP POLICY IF EXISTS fee_note_payments_portal ON fee_note_payments;
+CREATE POLICY fee_note_payments_portal ON fee_note_payments
+  FOR SELECT USING (app_mode() = 'PORTAL' AND EXISTS (SELECT 1 FROM fee_notes n WHERE n.id = fee_note_id));
+
+ALTER TABLE fee_note_paystack_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fee_note_paystack_attempts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS fee_note_paystack_attempts_policy ON fee_note_paystack_attempts;
+CREATE POLICY fee_note_paystack_attempts_policy ON fee_note_paystack_attempts
+  FOR ALL USING (
+    can_workspace_access_matter(tenant_id, matter_id)
+    OR (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  )
+  WITH CHECK (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id());
+
+-- A Paystack payment completing a fee note marks its fee entries paid.
+DROP POLICY IF EXISTS fee_entries_system_select ON fee_entries;
+CREATE POLICY fee_entries_system_select ON fee_entries
+  FOR SELECT USING (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id());
+DROP POLICY IF EXISTS fee_entries_system_settle ON fee_entries;
+CREATE POLICY fee_entries_system_settle ON fee_entries
+  FOR UPDATE USING (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id() AND status = 'PAID');
+`;
+
+// ============================================================================
 // CLIENT ACCOUNT (TRUST MONEY) LEDGER
 // Money held for clients, per matter and per designated client bank account.
 // Entries are append-only; a payout waits for a second person's approval; the
@@ -1662,6 +1916,15 @@ CREATE TABLE IF NOT EXISTS client_money_entries (
   -- Four eyes: whoever asked for a payout cannot approve it.
   CHECK (status <> 'POSTED' OR decided_by_user_id IS NULL OR decided_by_user_id <> requested_by_user_id)
 );
+ALTER TABLE client_money_entries ADD COLUMN IF NOT EXISTS fee_note_id uuid REFERENCES fee_notes(id);
+DO $do$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'client_money_entries_fee_note_type') THEN
+    ALTER TABLE client_money_entries ADD CONSTRAINT client_money_entries_fee_note_type
+      CHECK (fee_note_id IS NULL OR (entry_type = 'TRANSFER_TO_OFFICE' AND fee_entry_id IS NULL));
+  END IF;
+END
+$do$;
 CREATE INDEX IF NOT EXISTS client_money_entries_matter_idx ON client_money_entries (matter_id, bank_account_id, status);
 CREATE INDEX IF NOT EXISTS client_money_entries_account_idx ON client_money_entries (bank_account_id, entry_date);
 CREATE INDEX IF NOT EXISTS client_money_entries_pending_idx ON client_money_entries (tenant_id) WHERE status = 'PENDING_APPROVAL';
@@ -1695,12 +1958,12 @@ BEGIN
       RAISE EXCEPTION 'CLIENT_MONEY_IMMUTABLE: a % entry cannot change', OLD.status USING ERRCODE = 'check_violation';
     END IF;
     IF (NEW.tenant_id, NEW.matter_id, NEW.bank_account_id, NEW.entry_type, NEW.direction, NEW.amount_minor,
-        NEW.currency, NEW.entry_date, NEW.counterparty, NEW.purpose, NEW.fee_entry_id,
+        NEW.currency, NEW.entry_date, NEW.counterparty, NEW.purpose, NEW.fee_entry_id, NEW.fee_note_id,
         NEW.evidence_document_version_id, NEW.reversal_of_id, NEW.requested_by_user_id, NEW.created_at,
         NEW.share_with_client)
        IS DISTINCT FROM
        (OLD.tenant_id, OLD.matter_id, OLD.bank_account_id, OLD.entry_type, OLD.direction, OLD.amount_minor,
-        OLD.currency, OLD.entry_date, OLD.counterparty, OLD.purpose, OLD.fee_entry_id,
+        OLD.currency, OLD.entry_date, OLD.counterparty, OLD.purpose, OLD.fee_entry_id, OLD.fee_note_id,
         OLD.evidence_document_version_id, OLD.reversal_of_id, OLD.requested_by_user_id, OLD.created_at,
         OLD.share_with_client) THEN
       RAISE EXCEPTION 'CLIENT_MONEY_IMMUTABLE: only the decision can be recorded' USING ERRCODE = 'check_violation';

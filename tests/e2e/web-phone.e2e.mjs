@@ -307,6 +307,60 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await shot('10-fees');
   await noOverflow('fees');
 
+  // ---------- fee notes ----------
+  {
+    await page.goto(`${WEB}/workspace/fee-notes/settings`);
+    await page.getByRole('heading', { level: 1, name: 'Fee note settings' }).waitFor();
+    await page.getByLabel('The firm is registered for VAT (charge VAT on fees)').check();
+    await page.getByLabel('How to pay', { exact: true }).fill('Zenith Bank, Adeyemi & Co Office Account 1012345678');
+    await page.getByRole('button', { name: 'Save settings' }).click();
+    await page.locator('.flash', { hasText: 'Fee note settings saved' }).waitFor();
+    check('fee note settings saved', true);
+    await shot('10b-fee-note-settings');
+    await noOverflow('fee note settings');
+
+    await page.goto(`${matterUrl}?tab=fees`);
+    await openDetails('Prepare a fee note');
+    await page.getByLabel(/Review of title documents/).check();
+    await page.getByLabel('Bill to', { exact: true }).fill('Chinedu Eze Holdings Ltd');
+    await page.getByLabel('Client is', { exact: true }).selectOption('COMPANY');
+    const preview = page.locator('[data-testid="fee-note-preview"]');
+    await preview.filter({ hasText: '18,750' }).waitFor();
+    const previewText = await preview.innerText();
+    check('fee note preview adds 7.5% VAT and shows WHT', /201,562\.50/.test(previewText) && /18,750/.test(previewText), previewText);
+    await shot('10c-fee-note-prepare');
+    await noOverflow('prepare fee note');
+    await page.getByRole('button', { name: 'Issue fee note' }).click();
+    await page.locator('.flash', { hasText: 'issued for' }).waitFor();
+    const issued = await page.locator('.flash', { hasText: 'issued for' }).first().innerText();
+    check('fee note issued with a number', /0001/.test(issued), issued);
+
+    await openDetails('Record a payment on');
+    await page.getByLabel('Amount (NGN)', { exact: true }).fill('100,000');
+    await page.getByLabel('Bank or cheque reference', { exact: true }).fill('ZEN-TRF-5521');
+    await page.getByRole('button', { name: 'Record payment' }).click();
+    await page.locator('.flash', { hasText: 'still due' }).waitFor();
+    check('part payment leaves the rest due', /101,562\.50/.test(await page.locator('.flash', { hasText: 'still due' }).first().innerText()));
+    await shot('10d-fee-note-paid-part');
+    await noOverflow('fee note part paid');
+
+    await page.goto(`${WEB}/workspace/fee-notes`);
+    await page.getByRole('heading', { level: 1, name: 'Fee notes' }).waitFor();
+    const aged = await page.locator('[data-testid="aged-debtors"]').first().innerText();
+    check('aged debtors split cash due from WHT credit awaited', /82,812\.50/.test(aged) && /18,750/.test(aged), aged);
+    await shot('10e-fee-notes-list');
+    await noOverflow('fee notes list');
+    await page.locator('.list .title a').first().click();
+    await page.locator('[data-testid="fee-note-total"]').waitFor();
+    check('fee note document shows the total', /201,562\.50/.test(await page.locator('[data-testid="fee-note-total"]').innerText()));
+    check('fee note states the WHT rate correctly', (await page.getByText('Less WHT at 10% on fees').count()) === 1);
+    await page.emulateMedia({ media: 'print' });
+    check('print view hides the navigation', !(await page.locator('.navbar').first().isVisible().catch(() => false)));
+    await page.emulateMedia({ media: 'screen' });
+    await shot('10f-fee-note-document');
+    await noOverflow('fee note document');
+  }
+
   // ---------- contract on the matter ----------
   await page.goto(`${matterUrl}?tab=activity`);
   await openDetails('Hand off to another practice area');
@@ -556,6 +610,11 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await page.getByRole('button', { name: 'Send securely' }).click();
   await page.locator('.notice-ok', { hasText: 'Sent' }).waitFor();
   check('portal intake upload quarantined', (await page.locator('.badge', { hasText: 'Quarantined pending review' }).count()) === 1);
+  {
+    // Fee notes go to the CLIENT party only; this portal user is the BUYER.
+    await page.waitForLoadState('networkidle');
+    check('buyer party does not see the client\'s fee notes', (await page.locator('[data-testid="portal-fee-notes"]').count()) === 0);
+  }
   await shot('20-portal-matter');
   await noOverflow('portal matter');
   await page.getByRole('link', { name: 'Account' }).click();

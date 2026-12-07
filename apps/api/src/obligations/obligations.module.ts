@@ -1,3 +1,4 @@
+import { feeEntryOnLiveNote } from '../fee-notes/fee-notes.ledger.js';
 import {
   BadRequestException,
   Body,
@@ -738,6 +739,10 @@ export class FeesService {
         );
         const fee = res.rows[0];
         if (!fee) throw new NotFoundException('Fee entry not found.');
+        const onNote = await feeEntryOnLiveNote(client, feeId);
+        if (onNote) {
+          throw new ConflictException(`FEE_ON_NOTE: this entry is on fee note ${onNote}. Record payments or cancel the fee note instead.`);
+        }
         if (!FEE_STATUS_TRANSITIONS[fee.status].includes(input.status)) {
           throw new ConflictException(
             `FEE_STATUS_TRANSITION_INVALID: cannot move a ${fee.status} entry to ${input.status}.`,

@@ -891,3 +891,4 @@ export interface ProposedContractKeyTerms {
 
 export * from './court.js';
 export * from './client-money.js';
+export * from './fee-notes.js';

@@ -144,6 +144,35 @@ Permissions:
 LegalOS keeps the ledger. It does not move money at the bank. Check the firm's obligations under the
 Rules of Professional Conduct and its regulators' guidance on client accounts.
 
+## Fee notes
+
+Bills to clients, numbered and kept matter by matter (Workspace → **Fee notes**, and the **Fees** tab on each matter).
+
+- **Issuing:** tick the unbilled, billable fee and disbursement entries, say who is billed (individual, company or government) and issue. Numbers are gapless per firm and year (e.g. `FN/2026/0001`). The entries become `INVOICED` and can't go on a second fee note.
+- **VAT and WHT:** when the firm is registered for VAT, VAT (7.5% by default) is charged on fees, not disbursements. For companies and government, the note shows the withholding tax they deduct from fees (10% by default; set the rate in settings) and the cash to pay. The WHT part is settled when the credit note arrives (record it as a "WHT credit note" payment).
+- **Payments:** bank transfer, cheque, cash or POS, never more than is due. A note is part paid, awaiting the WHT credit note, or paid. When it is paid, its entries become `PAID`. A payment recorded by mistake is reversed with a reason, never edited or deleted.
+- **From client money:** on the Client money tab, a transfer to the office account can pay an open fee note. When it is approved, the payment is recorded on the fee note.
+- **Cancelling:** only a fee note with no payments can be cancelled. Its entries go back to unbilled; the number stays used.
+- **Fixed once issued:** a database trigger refuses changes to an issued note's lines and totals.
+- **Owed to the firm:** the Fee notes page shows aged debtors (not yet due, 1–30, 31–60, 61–90, over 90 days late) and WHT credit notes still awaited.
+- **Scale fees:** settings can hold percentage scales (with a minimum). When recording a fee on a property matter, LegalOS works out the fee from the agreed price. Check the rates against the current Remuneration Order.
+- **Printing:** each note opens as a document that prints cleanly on A4 or saves as PDF.
+- **Portal:** the portal user with the CLIENT role sees the firm's fee notes on their matter and can open, print and pay them.
+
+### Online payment (Paystack)
+
+The managing partner (or anyone with `fee:manage` and `tenant:manage_security`) connects the firm's own Paystack
+secret key in **Fee notes → Settings**. LegalOS checks it with Paystack, stores it encrypted, and only shows the last
+four characters. Clients can then press **Pay online** on their portal; the money goes straight into the firm's
+Paystack account. The payment is recorded when the client comes back from Paystack, or when Paystack calls the
+webhook. In Paystack, set the webhook URL to the **API** address followed by `/api/v1/webhooks/paystack`. The webhook
+is checked against Paystack's HMAC-SHA512 signature, every payment is confirmed with Paystack before it is
+recorded, and a payment is never recorded twice. Anything paid over the amount due is kept aside as unapplied.
+
+`PAYSTACK_API_BASE` changes the Paystack API address. Set it only in tests; leave it unset in production.
+
+Permissions: `fee:read` to see fee notes; `fee:manage` to issue them, record payments and change settings.
+
 ## Password reset
 
 `/forgot-password` emails a single-use link valid for 30 minutes (only its

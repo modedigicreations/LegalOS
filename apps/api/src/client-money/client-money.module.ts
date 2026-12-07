@@ -38,6 +38,7 @@ import {
   type WorkspaceClaims,
 } from '../security/security.module.js';
 import { lagosToday } from '../court/court.module.js';
+import { applyFeeNotePayment, feeEntryOnLiveNote, lockFeeNote, notePosition } from '../fee-notes/fee-notes.ledger.js';
 
 /**
  * Client account (trust money) ledger.
@@ -109,6 +110,7 @@ interface EntryRow {
   bank_reference: string | null;
   purpose: string;
   fee_entry_id: string | null;
+  fee_note_id: string | null;
   evidence_document_version_id: string | null;
   status: 'PENDING_APPROVAL' | 'POSTED' | 'REJECTED';
   reversal_of_id: string | null;
@@ -121,7 +123,7 @@ interface EntryRow {
 }
 
 const ENTRY_COLUMNS = `e.id, e.matter_id, e.bank_account_id, e.entry_type, e.direction, e.amount_minor, e.currency,
-  to_char(e.entry_date, 'YYYY-MM-DD') AS entry_date, e.counterparty, e.bank_reference, e.purpose, e.fee_entry_id,
+  to_char(e.entry_date, 'YYYY-MM-DD') AS entry_date, e.counterparty, e.bank_reference, e.purpose, e.fee_entry_id, e.fee_note_id,
   e.evidence_document_version_id, e.status, e.reversal_of_id, e.requested_by_user_id, e.decided_by_user_id,
   e.decided_at, e.decision_note, e.share_with_client, e.created_at`;
 
@@ -465,6 +467,7 @@ export class ClientMoneyService {
       bankReference: e.bank_reference,
       purpose: e.purpose,
       feeEntryId: e.fee_entry_id,
+      feeNoteId: e.fee_note_id,
       evidenceDocumentVersionId: e.evidence_document_version_id,
       status: e.status,
       reversalOfId: e.reversal_of_id,
@@ -505,7 +508,26 @@ export class ClientMoneyService {
            FROM fee_entries f
           WHERE f.matter_id = $1 AND f.status = 'INVOICED'
             AND NOT EXISTS (SELECT 1 FROM client_money_entries e WHERE e.fee_entry_id = f.id AND e.status <> 'REJECTED')
+            AND NOT EXISTS (SELECT 1 FROM fee_note_lines l WHERE l.fee_entry_id = f.id AND l.active)
           ORDER BY f.work_date`,
+        [matterId],
+      );
+      const notes = await client.query<{
+        id: string;
+        number: string;
+        currency: string;
+        total_minor: string;
+        wht_minor: string;
+        paid_cash_minor: string;
+        wht_credited_minor: string;
+        pending: string;
+      }>(
+        `SELECT n.id, n.number, n.currency, n.total_minor, n.wht_minor, n.paid_cash_minor, n.wht_credited_minor,
+                coalesce((SELECT sum(amount_minor) FROM client_money_entries e
+                           WHERE e.fee_note_id = n.id AND e.status = 'PENDING_APPROVAL'), 0) AS pending
+           FROM fee_notes n
+          WHERE n.matter_id = $1 AND n.status IN ('ISSUED','PART_PAID')
+          ORDER BY n.issue_date`,
         [matterId],
       );
       return {
@@ -525,6 +547,17 @@ export class ClientMoneyService {
           reversedById: e.reversed_by,
           mine: e.requested_by_user_id === actor.sub,
         })),
+        openFeeNotes: notes.rows
+          .map((n) => {
+            const pos = notePosition({
+              total_minor: n.total_minor,
+              wht_minor: n.wht_minor,
+              paid_cash_minor: n.paid_cash_minor,
+              wht_credited_minor: n.wht_credited_minor,
+            } as Parameters<typeof notePosition>[0]);
+            return { id: n.id, number: n.number, currency: n.currency, dueMinor: pos.cashOutstandingMinor - Number(n.pending) };
+          })
+          .filter((n) => n.dueMinor > 0),
         invoicedFees: fees.rows.map((f) => ({
           id: f.id,
           description: f.description,
@@ -598,8 +631,11 @@ export class ClientMoneyService {
 
   async requestPayout(actor: WorkspaceClaims, matterId: string, raw: unknown) {
     const input = parseOrThrow(RequestPayoutSchema, raw);
-    if (input.feeEntryId && input.entryType !== 'TRANSFER_TO_OFFICE') {
-      throw new BadRequestException('feeEntryId: only a transfer to the office account can settle a fee.');
+    if ((input.feeEntryId || input.feeNoteId) && input.entryType !== 'TRANSFER_TO_OFFICE') {
+      throw new BadRequestException('Only a transfer to the office account can settle a fee.');
+    }
+    if (input.feeEntryId && input.feeNoteId) {
+      throw new BadRequestException('Link the transfer to a fee note or to a fee entry, not both.');
     }
     assertNotFuture(input.entryDate);
     return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
@@ -614,6 +650,8 @@ export class ClientMoneyService {
         );
         const f = fee.rows[0];
         if (!f) throw new BadRequestException('feeEntryId: fee entry not found on this matter.');
+        const onNote = await feeEntryOnLiveNote(client, input.feeEntryId);
+        if (onNote) throw new ConflictException(`That fee is on fee note ${onNote}. Settle the fee note instead.`);
         if (f.status !== 'INVOICED') {
           throw new ConflictException('Fees can only be taken from client money once the client has been billed for them.');
         }
@@ -627,6 +665,22 @@ export class ClientMoneyService {
         );
         if (taken.rowCount) throw new ConflictException('A transfer for that fee has already been requested.');
       }
+      if (input.feeNoteId) {
+        const note = await lockFeeNote(client, matterId, input.feeNoteId);
+        if (note.status === 'CANCELLED' || note.status === 'PAID') throw new ConflictException('That fee note is not open.');
+        if (note.currency !== account.currency) throw new BadRequestException('The fee note is in a different currency from this account.');
+        const pending = await client.query<{ total: string }>(
+          `SELECT coalesce(sum(amount_minor), 0) AS total FROM client_money_entries
+            WHERE fee_note_id = $1 AND status = 'PENDING_APPROVAL'`,
+          [note.id],
+        );
+        const due = notePosition(note).cashOutstandingMinor - Number(pending.rows[0]!.total);
+        if (input.amountMinor > due) {
+          throw new BadRequestException(
+            `amountMinor: only ${formatMinor(Math.max(due, 0), note.currency)} of fee note ${note.number} is still due in cash.`,
+          );
+        }
+      }
       // Lock per matter and account so two requests cannot promise the same money.
       await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 7177))`, [`${matterId}:${account.id}`]);
       const pos = await matterPosition(client, matterId, account.id);
@@ -638,8 +692,9 @@ export class ClientMoneyService {
       const res = await client.query<{ id: string }>(
         `INSERT INTO client_money_entries
            (tenant_id, matter_id, bank_account_id, entry_type, direction, amount_minor, currency, entry_date,
-            counterparty, bank_reference, purpose, fee_entry_id, evidence_document_version_id, status, requested_by_user_id)
-         VALUES ($1,$2,$3,$4,'OUT',$5,$6,$7::date,$8,$9,$10,$11,$12,'PENDING_APPROVAL',$13) RETURNING id`,
+            counterparty, bank_reference, purpose, fee_entry_id, evidence_document_version_id, status, requested_by_user_id,
+            fee_note_id)
+         VALUES ($1,$2,$3,$4,'OUT',$5,$6,$7::date,$8,$9,$10,$11,$12,'PENDING_APPROVAL',$13,$14) RETURNING id`,
         [
           actor.tenantId,
           matterId,
@@ -654,6 +709,7 @@ export class ClientMoneyService {
           input.feeEntryId ?? null,
           evidence,
           actor.sub,
+          input.feeNoteId ?? null,
         ],
       );
       const id = res.rows[0]!.id;
@@ -671,6 +727,7 @@ export class ClientMoneyService {
           currency: account.currency,
           to: input.counterparty,
           feeEntryId: input.feeEntryId ?? null,
+          feeNoteId: input.feeNoteId ?? null,
         },
       });
       return { id, status: 'PENDING_APPROVAL' as const };
@@ -711,6 +768,17 @@ export class ClientMoneyService {
               WHERE id = $2 AND status = 'INVOICED'`,
             [actor.sub, e.fee_entry_id],
           );
+        }
+        if (e.fee_note_id) {
+          const note = await lockFeeNote(client, matterId, e.fee_note_id);
+          await applyFeeNotePayment(client, note, {
+            method: 'CLIENT_ACCOUNT',
+            amountMinor: Number(e.amount_minor),
+            receivedOn: lagosToday(),
+            reference: input.bankReference ?? e.bank_reference ?? 'Client account transfer',
+            recordedByUserId: actor.sub,
+            clientMoneyEntryId: e.id,
+          });
         }
         const amount = Number(e.amount_minor);
         await this.audit.appendEvent(client, {
@@ -783,7 +851,7 @@ export class ClientMoneyService {
         if (!e) throw new NotFoundException('Entry not found.');
         if (e.status !== 'POSTED') throw new ConflictException('Only a posted entry can be reversed. Reject a pending payout instead.');
         if (e.entry_type === 'REVERSAL') throw new ConflictException('A reversal cannot itself be reversed. Record a fresh entry.');
-        if (e.fee_entry_id) {
+        if (e.fee_entry_id || e.fee_note_id) {
           // Paid fees are final in the fee ledger. Money going back is a new receipt.
           throw new ConflictException(
             'FEE_SETTLED: this transfer paid a billed fee, which is now final. If the money goes back to the client account, record it as money received from the office account.',

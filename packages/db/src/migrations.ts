@@ -982,6 +982,9 @@ REVOKE DELETE ON contracts FROM legalos_app;
 REVOKE DELETE ON contract_templates FROM legalos_app;
 -- Announcements are withdrawn, never deleted
 REVOKE DELETE ON platform_announcements FROM legalos_app;
+-- Court records are history: cases are concluded and dates vacated, never deleted
+REVOKE DELETE ON court_cases FROM legalos_app;
+REVOKE DELETE ON court_hearings FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -1477,4 +1480,128 @@ BEGIN
            (SELECT count(*)::int FROM (SELECT user_id FROM s UNION SELECT user_id FROM c) x);
 END;
 $$;
+`;
+
+// ============================================================================
+// COURT DIARY & LITIGATION DEADLINES
+// Cases sit on a matter; hearings form a chain (each adjournment links to the
+// next date). Litigation deadlines are ordinary obligations tagged with the
+// court rule they came from, so they share reminders and the firm register.
+// ============================================================================
+export const LEGALOS_COURT_SQL = `
+CREATE TABLE IF NOT EXISTS court_cases (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  court_code text NOT NULL CHECK (court_code IN ('LAGOS_HC','FHC','FCT_HC','STATE_HC','COA','SC','MAGISTRATE','OTHER')),
+  court_name text NOT NULL CHECK (char_length(court_name) BETWEEN 3 AND 200),
+  division text,
+  suit_number text NOT NULL CHECK (char_length(suit_number) BETWEEN 2 AND 80),
+  judge text,
+  courtroom text,
+  our_side text NOT NULL CHECK (our_side IN ('CLAIMANT','DEFENDANT','APPELLANT','RESPONDENT','APPLICANT','PROSECUTION','ACCUSED','OTHER')),
+  other_side text,
+  status text NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','CONCLUDED')),
+  concluded_outcome text,
+  concluded_at timestamptz,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (matter_id, suit_number)
+);
+CREATE INDEX IF NOT EXISTS court_cases_matter_idx ON court_cases (matter_id);
+
+CREATE TABLE IF NOT EXISTS court_hearings (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  case_id uuid NOT NULL REFERENCES court_cases(id) ON DELETE CASCADE,
+  hearing_date date NOT NULL,
+  hearing_time time,
+  purpose text NOT NULL CHECK (purpose IN ('MENTION','PRE_TRIAL','MOTION','HEARING','TRIAL','CONTINUATION','ADOPTION','RULING','JUDGMENT','REPORT','OTHER')),
+  appearing_user_id uuid REFERENCES users(id),
+  status text NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('SCHEDULED','DONE','VACATED')),
+  outcome text CHECK (outcome IS NULL OR outcome IN ('ADJOURNED','HELD','COURT_DID_NOT_SIT','RULING_DELIVERED','JUDGMENT_DELIVERED','STRUCK_OUT','SETTLED')),
+  adjournment_reason text,
+  counsel_note text,
+  client_summary text,
+  share_with_client boolean NOT NULL DEFAULT true,
+  previous_hearing_id uuid REFERENCES court_hearings(id),
+  next_hearing_id uuid REFERENCES court_hearings(id),
+  obligation_id uuid REFERENCES obligations(id),
+  recorded_by_user_id uuid REFERENCES users(id),
+  recorded_at timestamptz,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((status = 'DONE') = (outcome IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS court_hearings_diary_idx ON court_hearings (tenant_id, hearing_date);
+CREATE INDEX IF NOT EXISTS court_hearings_case_idx ON court_hearings (case_id, hearing_date);
+-- One open date per case at a time: recording an outcome closes the old one first.
+CREATE UNIQUE INDEX IF NOT EXISTS court_hearings_one_open_idx ON court_hearings (case_id) WHERE status = 'SCHEDULED';
+
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS court_case_id uuid REFERENCES court_cases(id);
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS court_rule_id text;
+ALTER TABLE obligations ADD COLUMN IF NOT EXISTS court_rule_start_date date;
+
+CREATE TABLE IF NOT EXISTS court_rule_settings (
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  rule_id text NOT NULL,
+  amount integer NOT NULL CHECK (amount BETWEEN 1 AND 3650),
+  note text,
+  confirmed_by_user_id uuid NOT NULL REFERENCES users(id),
+  confirmed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, rule_id)
+);
+
+CREATE TABLE IF NOT EXISTS court_non_working_days (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  day date NOT NULL,
+  name text NOT NULL CHECK (char_length(name) BETWEEN 3 AND 120),
+  kind text NOT NULL CHECK (kind IN ('HOLIDAY','VACATION')),
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, day, kind)
+);
+
+ALTER TABLE court_cases ENABLE ROW LEVEL SECURITY;
+ALTER TABLE court_cases FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS court_cases_workspace ON court_cases;
+CREATE POLICY court_cases_workspace ON court_cases
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS court_cases_portal ON court_cases;
+CREATE POLICY court_cases_portal ON court_cases
+  FOR SELECT USING (can_portal_view_item(matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT']));
+
+ALTER TABLE court_hearings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE court_hearings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS court_hearings_workspace ON court_hearings;
+CREATE POLICY court_hearings_workspace ON court_hearings
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+-- Clients see the dates the firm shares, never the internal counsel note (the
+-- portal API selects named columns; see PortalService).
+DROP POLICY IF EXISTS court_hearings_portal ON court_hearings;
+CREATE POLICY court_hearings_portal ON court_hearings
+  FOR SELECT USING (
+    share_with_client = true
+    AND status <> 'VACATED'
+    AND can_portal_view_item(matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT'])
+  );
+
+ALTER TABLE court_rule_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE court_rule_settings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS court_rule_settings_tenant ON court_rule_settings;
+CREATE POLICY court_rule_settings_tenant ON court_rule_settings
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+ALTER TABLE court_non_working_days ENABLE ROW LEVEL SECURITY;
+ALTER TABLE court_non_working_days FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS court_non_working_days_tenant ON court_non_working_days;
+CREATE POLICY court_non_working_days_tenant ON court_non_working_days
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
 `;

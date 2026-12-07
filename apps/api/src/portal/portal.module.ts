@@ -196,6 +196,18 @@ export class PortalService {
            ORDER BY occurred_at DESC`,
           [matterId],
         );
+        // Court dates the firm shared. Internal counsel notes and adjournment
+        // reasons are never selected here.
+        const courtRes = await client.query(
+          `SELECT h.id, to_char(h.hearing_date, 'YYYY-MM-DD') AS hearing_date,
+                  to_char(h.hearing_time, 'HH24:MI') AS hearing_time, h.purpose, h.status, h.outcome,
+                  h.client_summary, c.suit_number, c.court_name, c.division, c.courtroom
+             FROM court_hearings h JOIN court_cases c ON c.id = h.case_id
+            WHERE h.matter_id = $1
+            ORDER BY h.hearing_date DESC
+            LIMIT 100`,
+          [matterId],
+        );
         const dropsRes = await client.query(
           `SELECT id, title, file_name, purpose, sha256_hex, status, created_at, reviewed_at
            FROM portal_intake_drops
@@ -286,6 +298,7 @@ export class PortalService {
           sharedDocuments: docsRes.rows,
           timeline: timelineRes.rows,
           myIntakeSubmissions: dropsRes.rows,
+          courtDates: courtRes.rows,
         };
       },
     );

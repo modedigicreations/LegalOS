@@ -335,6 +335,60 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await shot('11-contracts');
   await noOverflow('matter contracts');
 
+  // ---------- court diary ----------
+  {
+    const lagosDay = (offset) => new Date(Date.now() + 3600_000 + offset * 86_400_000).toISOString().slice(0, 10);
+    await page.goto(`${contractsMatterUrl}?tab=court`);
+    await page.getByLabel('Court', { exact: true }).selectOption('LAGOS_HC');
+    await page.getByLabel('Division (optional)', { exact: true }).fill('Ikeja');
+    await page.getByLabel('Suit number', { exact: true }).fill('ID/4521/2026');
+    await page.getByLabel('Judge (optional)', { exact: true }).fill('Hon. Justice O. Alabi');
+    await page.getByLabel('Courtroom (optional)', { exact: true }).fill('Court 7');
+    await page.getByLabel('First court date (optional)', { exact: true }).fill(lagosDay(-1));
+    await page.getByLabel('For', { exact: true }).selectOption('MENTION');
+    await noOverflow('add court case');
+    await page.getByRole('button', { name: 'Add case' }).click();
+    await page.locator('.flash', { hasText: 'added to the court diary' }).waitFor();
+    const nextDate = page.locator('[data-testid="next-court-date"]');
+    await nextDate.waitFor();
+    check('court case added with its first date', (await nextDate.innerText()).includes('Mention'));
+
+    // What happened in court: adjourned, with a rule deadline.
+    await page.getByLabel('What happened', { exact: true }).selectOption('ADJOURNED');
+    await page.getByLabel('Adjourned to', { exact: true }).fill(lagosDay(30));
+    await page.getByLabel('Next date is for', { exact: true }).selectOption('HEARING');
+    await page.getByLabel('Why it was adjourned', { exact: false }).fill('Defendant asked for time to file');
+    await page.getByLabel(/Reply to statement of defence/).check();
+    await page.getByText(/^Due \d/).first().waitFor();
+    await shot('11b-court-outcome');
+    await noOverflow('court outcome form');
+    await page.getByRole('button', { name: 'Save what happened' }).click();
+    await page.locator('.flash', { hasText: 'is in the diary' }).waitFor();
+    check('outcome recorded: next date and deadline set', (await nextDate.innerText()).includes('Hearing'));
+    check('rule deadline listed on the case', (await page.locator('h3', { hasText: 'Rule deadlines' }).count()) === 1);
+    await shot('11c-court-case');
+    await noOverflow('court case');
+
+    await page.goto(`${WEB}/workspace/court`);
+    await page.getByRole('heading', { level: 1, name: 'Court diary' }).waitFor();
+    await page.getByLabel('Show', { exact: true }).selectOption('30');
+    await page.locator('.list .title', { hasText: 'ID/4521/2026' }).first().waitFor();
+    check('court diary lists the next date', true);
+    await shot('11d-court-diary');
+    await noOverflow('court diary');
+
+    await page.getByRole('link', { name: /Rules, calculator/ }).click();
+    await page.getByRole('heading', { level: 1, name: /Court rules/ }).waitFor();
+    await page.getByLabel('Clock starts on', { exact: true }).fill('2026-12-18');
+    await page.getByLabel('Period', { exact: true }).fill('7');
+    await page.getByRole('button', { name: 'Work out the date' }).click();
+    const calc = page.locator('[data-testid="calc-result"]');
+    await calc.waitFor();
+    check('deadline calculator skips Christmas and the weekend', (await calc.innerText()).includes('28 Dec 2026'), await calc.innerText());
+    await shot('11e-court-rules');
+    await noOverflow('court rules');
+  }
+
   // ---------- add a client party with portal access ----------
   await page.goto(`${matterUrl}?tab=people`);
   await openDetails('Add a party');

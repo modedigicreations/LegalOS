@@ -80,6 +80,36 @@ Who is an admin is set by the API's environment:
 | `SUPERADMIN_INITIAL_PASSWORD` | 12+ characters. Used only to create a listed account that doesn't exist yet. That account must change it and set up an authenticator app before it can do anything. |
 | `SUPERADMIN_NAME` | Display name for a newly created admin (optional). |
 
+## Court diary and litigation deadlines
+
+Add a court case to any matter (court, suit number, judge, courtroom, the side
+you act for) with its first date. After each sitting, **Record what happened**
+in one step: the outcome, the date it was adjourned to, who appears next time,
+an internal note, and the deadlines that sitting started. LegalOS then:
+
+- closes the date and puts the next one in the diary, with email reminders to
+  the lawyer appearing (7 days and 1 day before);
+- creates each rule deadline as an ordinary deadline (in the firm register,
+  with reminders 7, 3 and 1 days before, due by 4pm Lagos time);
+- posts a plain update to the client portal, unless you untick it (internal
+  notes and adjournment reasons are never shown to clients).
+
+**Court diary** lists who is in which court, day by day, and every past date
+whose outcome hasn't been recorded. **Rules, calculator & holidays** has the
+deadline calculator, the time limits, and the firm's holiday calendar.
+
+How days are counted: the start day isn't counted; for periods of 6 days or
+less, weekends and public holidays aren't counted; a period ending on a day the
+registry is closed runs to the next working day. Fixed federal holidays and
+Easter are built in. Firms add Sallah and Maulud holidays when declared, and
+court vacations (a deadline that lands in a vacation is flagged, not moved).
+
+Time limits: the appeal periods come from the Court of Appeal Act and the
+Supreme Court Act. Every other day count (Lagos High Court, Federal High Court
+and Court of Appeal rules) is a default that a partner must check against the
+current rules and confirm, or correct, on the rules page. Unconfirmed rules are
+labelled "Check before relying", and each deadline they create says so.
+
 ### Announcements
 
 Platform admins post notices under **Platform → Announcements** to firm staff,

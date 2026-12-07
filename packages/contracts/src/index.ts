@@ -90,6 +90,7 @@ export const PermissionSchema = z.enum([
   'fee:manage',
   'contract_template:manage',
   'contract:approve',
+  'court_rules:confirm',
 ]);
 export type Permission = z.infer<typeof PermissionSchema>;
 
@@ -119,6 +120,7 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'fee:manage',
     'contract_template:manage',
     'contract:approve',
+    'court_rules:confirm',
   ],
   LAWYER: [
     'matter:create',
@@ -869,3 +871,5 @@ export interface ProposedContractKeyTerms {
   currency: string | null;
   citations: Array<{ field: string; excerpt: string }>;
 }
+
+export * from './court.js';

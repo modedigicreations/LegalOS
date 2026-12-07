@@ -36,6 +36,59 @@ interface PortalView {
   sharedDocuments: Row[];
   timeline: Row[];
   myIntakeSubmissions: Row[];
+  courtDates?: Row[];
+}
+
+const PURPOSE_WORDS: Record<string, string> = {
+  MENTION: 'mention',
+  PRE_TRIAL: 'pre-trial conference',
+  MOTION: 'a motion',
+  HEARING: 'hearing',
+  TRIAL: 'trial',
+  CONTINUATION: 'continuation of trial',
+  ADOPTION: 'adoption of final addresses',
+  RULING: 'ruling',
+  JUDGMENT: 'judgment',
+  REPORT: 'report of settlement',
+  OTHER: 'court business',
+};
+const courtDay = (d: string) => formatDate(`${d}T12:00:00+01:00`);
+
+function CourtDates({ dates }: { dates: Row[] }) {
+  const next = dates.find((d) => d.status === 'SCHEDULED');
+  const past = dates.filter((d) => d.status === 'DONE');
+  return (
+    <section className="card" aria-labelledby="court-h">
+      <h2 id="court-h">Court dates</h2>
+      {next ? (
+        <div className="next-date" data-testid="portal-next-court-date">
+          <div className="title">
+            Next: {courtDay(next.hearing_date)}
+            {next.hearing_time ? ` at ${next.hearing_time}` : ''}, for {PURPOSE_WORDS[next.purpose] ?? 'court business'}
+          </div>
+          <div className="meta">
+            {next.suit_number} · {next.court_name}
+            {next.division ? `, ${next.division}` : ''}
+            {next.courtroom ? ` · ${next.courtroom}` : ''}
+          </div>
+        </div>
+      ) : (
+        <p className="meta">No upcoming court date.</p>
+      )}
+      {past.length ? (
+        <ul className="list">
+          {past.slice(0, 10).map((d) => (
+            <li key={d.id}>
+              <div className="main">
+                <div>{courtDay(d.hearing_date)} · {humanize(d.outcome)}</div>
+                {d.client_summary ? <div className="meta">{d.client_summary}</div> : null}
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
 }
 
 const PURPOSES = {
@@ -155,6 +208,8 @@ export default function PortalMatter() {
         </div>
         <StatusBadge status={data.matter.status} />
       </div>
+
+      {data.courtDates?.length ? <CourtDates dates={data.courtDates} /> : null}
 
       {data.milestones.length ? (
         <section className="card">

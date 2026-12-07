@@ -2,6 +2,7 @@ import pg, { type Pool, type PoolClient } from 'pg';
 import {
   DEV_APP_ROLE_PASSWORD,
   LEGALOS_ACCOUNT_SQL,
+  LEGALOS_COURT_SQL,
   LEGALOS_APP_ROLE_GRANTS_SQL,
   LEGALOS_CONTRACTS_SQL,
   LEGALOS_PLATFORM_SQL,
@@ -16,6 +17,7 @@ export {
   LEGALOS_CONTRACTS_SQL,
   LEGALOS_PLATFORM_SQL,
   LEGALOS_ACCOUNT_SQL,
+  LEGALOS_COURT_SQL,
   LEGALOS_APP_ROLE_GRANTS_SQL,
   buildAppRoleGrantsSql,
 };
@@ -52,6 +54,7 @@ export async function runMigrations(adminPool: Pool): Promise<void> {
     await client.query(LEGALOS_CONTRACTS_SQL);
     await client.query(LEGALOS_PLATFORM_SQL);
     await client.query(LEGALOS_ACCOUNT_SQL);
+    await client.query(LEGALOS_COURT_SQL);
     await client.query(buildAppRoleGrantsSql(resolveAppRolePassword()));
     await client.query('COMMIT');
   } catch (err) {

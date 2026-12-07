@@ -141,7 +141,7 @@ function RecordReceipt({ matterId, dossier, accounts, onDone }: { matterId: stri
         </Field>
         <VersionSelect dossier={dossier} value={evidence} onChange={setEvidence} label="Evidence (optional)" hint="e.g. the credit alert or teller" />
       </div>
-      <Check label="Tell the client on their portal" checked={tell} onChange={setTell} />
+      <Check label="Also post a note on the client's timeline (their money statement always shows every posted movement)" checked={tell} onChange={setTell} />
       <button className="btn" disabled={action.busy}>
         Record money received
       </button>
@@ -298,7 +298,7 @@ export function DecidePayout({ matterId, entry, onDone }: { matterId: string; en
           <input maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} />
         </Field>
       </div>
-      <Check label="Tell the client on their portal" checked={tell} onChange={setTell} />
+      <Check label="Also post a note on the client's timeline (their money statement always shows every posted movement)" checked={tell} onChange={setTell} />
       <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
         <button
           type="button"

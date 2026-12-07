@@ -2119,6 +2119,7 @@ CREATE TABLE IF NOT EXISTS property_completions (
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   share_with_client boolean NOT NULL DEFAULT true,
   target_completion_date date,
+  visible_to_party_roles text[] NOT NULL DEFAULT ARRAY['CLIENT','BUYER']::text[],
   updated_by_user_id uuid REFERENCES users(id),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -2141,6 +2142,8 @@ CREATE TABLE IF NOT EXISTS property_completion_steps (
   UNIQUE (matter_id, step_code),
   CHECK (status <> 'DONE' OR done_on IS NOT NULL)
 );
+ALTER TABLE property_completions
+  ADD COLUMN IF NOT EXISTS visible_to_party_roles text[] NOT NULL DEFAULT ARRAY['CLIENT','BUYER']::text[];
 CREATE INDEX IF NOT EXISTS property_completion_steps_tenant_idx ON property_completion_steps (tenant_id, matter_id);
 
 ALTER TABLE property_completions ENABLE ROW LEVEL SECURITY;
@@ -2153,7 +2156,7 @@ DROP POLICY IF EXISTS property_completions_portal ON property_completions;
 CREATE POLICY property_completions_portal ON property_completions
   FOR SELECT USING (
     property_completions.share_with_client
-    AND can_portal_view_item(property_completions.matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT','BUYER','SELLER']::text[])
+    AND can_portal_view_item(property_completions.matter_id, 'SELECTED_PARTY_ROLES', property_completions.visible_to_party_roles)
   );
 
 ALTER TABLE property_completion_steps ENABLE ROW LEVEL SECURITY;
@@ -2165,9 +2168,9 @@ CREATE POLICY property_completion_steps_workspace ON property_completion_steps
 DROP POLICY IF EXISTS property_completion_steps_portal ON property_completion_steps;
 CREATE POLICY property_completion_steps_portal ON property_completion_steps
   FOR SELECT USING (
-    can_portal_view_item(property_completion_steps.matter_id, 'SELECTED_PARTY_ROLES', ARRAY['CLIENT','BUYER','SELLER']::text[])
-    AND EXISTS (SELECT 1 FROM property_completions pc
-                WHERE pc.matter_id = property_completion_steps.matter_id AND pc.share_with_client)
+    EXISTS (SELECT 1 FROM property_completions pc
+             WHERE pc.matter_id = property_completion_steps.matter_id AND pc.share_with_client
+               AND can_portal_view_item(pc.matter_id, 'SELECTED_PARTY_ROLES', pc.visible_to_party_roles))
   );
 `;
 

@@ -15,7 +15,7 @@ export interface CompletionStepView {
 export interface CompletionView {
   matter: { id: string; reference: string; title: string; module: string };
   property: { address: string; state: string } | null;
-  settings: { shareWithClient: boolean; targetCompletionDate: string | null };
+  settings: { shareWithClient: boolean; targetCompletionDate: string | null; visibleToPartyRoles: string[] };
   current: CompletionStepCode | null;
   progress: { done: number; applicable: number };
   steps: CompletionStepView[];

@@ -123,7 +123,7 @@ Posting and withdrawing need the admin's authenticator code.
 Money the firm holds for clients, kept matter by matter and per designated client bank account
 (Workspace → **Client money**, and the **Client money** tab on each matter).
 
-- **Money in** is recorded at once, with the date it reached the account, who paid it and why, and optional evidence from the Matter Vault. The client can be told on their portal.
+- **Money in** is recorded at once, with the date it reached the account, who paid it and why, and optional evidence from the Matter Vault. The client can be sent a timeline note; their portal money statement always shows every posted movement.
 - **Money out** (payment to a third party, transfer of billed fees to the office account, refund) is a request. Someone **other than the requester** with `client_money:approve` must approve it. Where the firm requires MFA step-up, approval asks for an authenticator code.
 - **No matter is ever overdrawn.** A request can't promise more than the client holds after other pending payouts. On approval, a database trigger locks that matter's money in that account and refuses any posting that would take the balance below zero, so one client's money can never pay for another, even when two approvals race.
 - **Fees** can only be taken once billed (`INVOICED`), for no more than the fee, once. Approval marks the fee `PAID`, which is final. If the money goes back, record it as a receipt from the office account.
@@ -220,7 +220,7 @@ You need `matter:update` and `obligation:manage` to record steps. Anyone with `m
 
 **Completions page** (`/workspace/property`): every open property matter, showing the next step, progress, the next deadline, and matters with no progress in 30 days. You can filter by overdue, stalled or complete, and by the step each matter is waiting on.
 
-**Client view.** Clients, buyers and sellers with portal access see the steps and their dates on their matter page. They never see your notes, references or proof. Turn this off per matter under **Target date and client view**, where you can also set a target completion date.
+**Client view.** Portal parties see the steps and their dates on their matter page. They never see your notes, references or proof. By default the client and the buyer see it; the seller (usually the other side on a purchase) only if you tick it. Change this, or turn sharing off, per matter under **Target date and client view**, where you can also set a target completion date.
 
 ## Password reset
 

@@ -78,10 +78,13 @@ function StepForm({ matterId, s, documents, onDone }: {
                 onChange={(e) => setNote(e.target.value)}
               />
             </Field>
-            {documents.length ? (
+            {documents.length || s.evidence ? (
               <Field label="Proof from Documents (optional)" className="span-2">
                 <select value={evidence} onChange={(e) => setEvidence(e.target.value)}>
                   <option value="">None</option>
+                  {s.evidence && !documents.some((d) => d.versionId === s.evidence!.versionId) ? (
+                    <option value={s.evidence.versionId}>{s.evidence.title} (earlier version)</option>
+                  ) : null}
                   {documents.map((d) => (
                     <option key={d.versionId} value={d.versionId}>
                       {d.title}
@@ -105,13 +108,15 @@ function Settings({ matterId, data, onDone }: { matterId: string; data: Completi
   const action = useAction({ persist: true });
   const [share, setShare] = useState(data.settings.shareWithClient);
   const [target, setTarget] = useState(data.settings.targetCompletionDate ?? '');
+  const [roles, setRoles] = useState<string[]>(data.settings.visibleToPartyRoles);
+  const toggle = (r: string, on: boolean) => setRoles((p) => (on ? [...new Set([...p, r])] : p.filter((x) => x !== r)));
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
         void action.run(async () => {
           await api(`matters/${matterId}/completion/settings`, {
-            body: { shareWithClient: share, targetCompletionDate: target || null },
+            body: { shareWithClient: share, targetCompletionDate: target || null, visibleToPartyRoles: roles },
           });
           await onDone();
           return 'Saved.';
@@ -129,6 +134,14 @@ function Settings({ matterId, data, onDone }: { matterId: string; data: Completi
         checked={share}
         onChange={setShare}
       />
+      {share ? (
+        <fieldset className="field">
+          <legend>Who sees it</legend>
+          <Check label="Our client" checked={roles.includes('CLIENT')} onChange={(v) => toggle('CLIENT', v)} />
+          <Check label="Buyer" checked={roles.includes('BUYER')} onChange={(v) => toggle('BUYER', v)} />
+          <Check label="Seller (usually the other side on a purchase)" checked={roles.includes('SELLER')} onChange={(v) => toggle('SELLER', v)} />
+        </fieldset>
+      ) : null}
       <button className="btn btn-small btn-secondary" disabled={action.busy}>
         Save settings
       </button>

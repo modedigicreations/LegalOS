@@ -283,6 +283,44 @@ Only events the client can already see in the portal are sent.
 
 Replies are not read by LegalOS. The message tells clients to use the portal or call the firm.
 
+## Compliance and conflict check
+
+**Conflict check** (Compliance page, or a matter's Compliance tab). Enter the names involved and who each one is: the proposed client, the other side, or someone related. LegalOS searches every name the firm holds:
+
+- clients and other parties on matters
+- the other side in court cases
+- contract counterparties
+- CAC companies, directors and shareholders
+- names billed on fee notes
+- client-money payers and payees
+- names from enquiries the firm declined
+
+Matching ignores titles and company words (Chief, Alhaji, Ltd, Plc) and allows one-letter slips in longer names. A match is marked **adverse** when the new work would put the firm against someone it acts or acted for, or on behalf of someone it was against.
+
+- **No matches:** the check is cleared automatically.
+- **Any matches:** a partner, compliance officer or managing partner decides. The choices are clear, waived with consent (a note is required) or declined (a note is required). The decision is final. If something changes, run a new check.
+- **Matches in restricted matters:** these are counted for everyone, but the matter and the name on file are shown only to people who can open that matter. Only someone who can see every match can clear or waive the check.
+- **Declined enquiries:** the names are kept and found by later searches.
+
+**Requiring a check before a matter is opened** (Compliance → Settings). The new-matter form then asks for a check that is cleared or waived, less than 90 days old and not yet used. Each check opens one matter. Matters created by a cross-module handoff are exempt.
+
+**Client due diligence.** Record due diligence for each client on the matter's Compliance tab:
+
+- the ID seen (only its last 4 characters are stored; the copy itself goes in Documents)
+- the date it was checked
+- the risk level
+- whether the client is a politically exposed person (PEP)
+- for companies, who owns or controls them
+
+PEPs are always high risk. High-risk clients need a source of funds and approval by a partner or compliance officer who did not record the check. Reviews fall due after 12 months for high-risk clients and 36 months for others (configurable). Earlier records are kept, never edited.
+
+**Cash.** Client-money receipts record how the money arrived. Cash needs a written reason when either:
+
+- cash from the same payer on the matter over 7 days goes over ₦5m, or
+- it is not in naira.
+
+The ₦5m limit is configurable. This follows the Money Laundering (Prevention and Prohibition) Act 2022, s.2, which sets ₦5m for individuals and ₦10m for companies. Flagged cash is listed on the Compliance page. LegalOS does not file reports with the NFIU or SCUML; that decision stays with your compliance officer. Check the limits against current rules.
+
 ## Password reset
 
 `/forgot-password` emails a single-use link valid for 30 minutes (only its

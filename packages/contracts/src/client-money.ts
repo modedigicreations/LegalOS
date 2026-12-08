@@ -48,6 +48,9 @@ export const RecordReceiptSchema = z.object({
   purpose: z.string().trim().min(3).max(500),
   evidenceDocumentVersionId: z.string().uuid().optional(),
   tellClient: z.boolean().default(true),
+  /** How it came in. Cash over the legal limits needs an explanation. */
+  receivedAs: z.enum(['TRANSFER', 'CASH', 'CHEQUE', 'OTHER']).default('TRANSFER'),
+  cashNote: z.string().trim().min(10).max(500).optional(),
 });
 
 export const RequestPayoutSchema = z.object({

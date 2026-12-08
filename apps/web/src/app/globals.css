@@ -1427,3 +1427,15 @@ dialog.dialog::backdrop {
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+
+.linkish {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent, inherit);
+  text-decoration: underline;
+  cursor: pointer;
+  text-align: left;
+}

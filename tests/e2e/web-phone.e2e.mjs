@@ -725,6 +725,49 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await noOverflow('client updates tab');
   }
 
+  // ---------- compliance: conflict check and client due diligence ----------
+  {
+    await page.goto(`${WEB}/workspace/compliance`);
+    const form = page.locator('[data-testid="conflict-form"]');
+    await form.getByLabel('What the work is').fill('Eze Holdings: new office lease');
+    await form.getByLabel('Name 1', { exact: true }).fill('Eze Holdings Limited');
+    await form.getByLabel('Who name 2 is').selectOption('OTHER_SIDE');
+    await form.getByLabel('Name 2', { exact: true }).fill('Zubairu Tanko-Bello Properties');
+    await shot('12c-conflict-form');
+    await noOverflow('conflict check form');
+    await form.getByRole('button', { name: 'Search the firm' }).click();
+    const result = page.locator('[data-testid="conflict-result"]');
+    await result.waitFor();
+    const hits = await result.innerText();
+    check('conflict search finds our existing client', /Eze Holdings Ltd/.test(hits) && /Client on a matter/.test(hits), hits);
+    const decide = page.locator('[data-testid="conflict-decide"]');
+    await decide.getByLabel('Decision').selectOption('CLEAR');
+    await decide.getByRole('button', { name: 'Record decision' }).click();
+    await page.locator('.flash', { hasText: 'Recorded: Clear' }).waitFor();
+    check('cleared check is ready to open a matter', /ready to open a matter/.test(await page.locator('[data-testid="conflict-list"]').innerText()));
+    await shot('12d-conflict-result');
+    await noOverflow('compliance page');
+
+    await page.goto(`${matterUrl}?tab=compliance`);
+    await page.locator('[data-testid="cdd-section"]').waitFor();
+    await openDetails('Record due diligence for Eze Holdings Ltd');
+    const cdd = page
+      .locator('details', { has: page.locator(':scope > summary', { hasText: 'Record due diligence for Eze Holdings Ltd' }) })
+      .locator('[data-testid="cdd-form"]');
+    await cdd.getByLabel('Client is').selectOption('COMPANY');
+    await cdd.getByLabel('ID seen').selectOption('CAC_CERTIFICATE');
+    await cdd.getByLabel('Last 4 characters of the ID number').fill('5512');
+    await cdd.getByLabel('Who owns or controls it').fill('Chinedu Eze 70%\nAda Eze 30%');
+    await shot('12e-cdd-form');
+    await noOverflow('due diligence form');
+    await cdd.getByRole('button', { name: 'Record due diligence' }).click();
+    await page.locator('.flash', { hasText: 'Review due' }).waitFor();
+    const sec = await page.locator('[data-testid="cdd-section"]').innerText();
+    check('due diligence recorded and current', /ending 5512/.test(sec) && /Chinedu Eze 70%/.test(sec), sec);
+    await shot('12f-compliance-tab');
+    await noOverflow('compliance tab');
+  }
+
   // ---------- registers ----------
   for (const [p, name] of [
     ['/workspace', '13-dashboard'],

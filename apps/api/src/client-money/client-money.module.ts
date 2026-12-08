@@ -584,11 +584,33 @@ export class ClientMoneyService {
       const account = await loadAccount(client, input.bankAccountId);
       if (!account.is_active) throw new ConflictException('That client account is closed.');
       const evidence = await this.assertEvidence(client, matterId, input.evidenceDocumentVersionId);
+      let overCashLimit = false;
+      if (input.receivedAs === 'CASH') {
+        // MLPPA 2022 s.2 cash limits; cash from the same payer on this matter over 7 days counts together.
+        const lim = await client.query<{ cash_limit_individual_minor: string }>(
+          'SELECT cash_limit_individual_minor FROM compliance_settings WHERE tenant_id = $1',
+          [actor.tenantId],
+        );
+        const limit = Number(lim.rows[0]?.cash_limit_individual_minor ?? 500_000_000);
+        const prior = await client.query<{ total: string }>(
+          `SELECT coalesce(sum(amount_minor),0)::text AS total FROM client_money_entries
+            WHERE matter_id = $1 AND received_as = 'CASH' AND status = 'POSTED' AND lower(counterparty) = lower($2)
+              AND entry_date BETWEEN $3::date - 6 AND $3::date`,
+          [matterId, input.counterparty, input.entryDate],
+        );
+        overCashLimit = account.currency !== 'NGN' || Number(prior.rows[0]!.total) + input.amountMinor > limit;
+        if (overCashLimit && !input.cashNote) {
+          throw new BadRequestException(
+            'cashNote: this cash is over the legal cash limit (MLPPA 2022 s.2), counting cash from the same payer in the last 7 days. Explain why it was accepted in cash.',
+          );
+        }
+      }
       const res = await client.query<{ id: string }>(
         `INSERT INTO client_money_entries
            (tenant_id, matter_id, bank_account_id, entry_type, direction, amount_minor, currency, entry_date,
-            counterparty, bank_reference, purpose, evidence_document_version_id, status, requested_by_user_id, share_with_client)
-         VALUES ($1,$2,$3,'RECEIPT','IN',$4,$5,$6::date,$7,$8,$9,$10,'POSTED',$11,$12) RETURNING id`,
+            counterparty, bank_reference, purpose, evidence_document_version_id, status, requested_by_user_id, share_with_client,
+            received_as, cash_note)
+         VALUES ($1,$2,$3,'RECEIPT','IN',$4,$5,$6::date,$7,$8,$9,$10,'POSTED',$11,$12,$13,$14) RETURNING id`,
         [
           actor.tenantId,
           matterId,
@@ -602,6 +624,8 @@ export class ClientMoneyService {
           evidence,
           actor.sub,
           input.tellClient,
+          input.receivedAs,
+          input.receivedAs === 'CASH' ? input.cashNote ?? null : null,
         ],
       );
       const id = res.rows[0]!.id;
@@ -614,7 +638,14 @@ export class ClientMoneyService {
         action: 'CLIENT_MONEY_RECEIVED',
         entityType: 'client_money_entry',
         entityId: id,
-        payload: { amountMinor: input.amountMinor, currency: account.currency, bankAccountId: account.id, from: input.counterparty },
+        payload: {
+          amountMinor: input.amountMinor,
+          currency: account.currency,
+          bankAccountId: account.id,
+          from: input.counterparty,
+          receivedAs: input.receivedAs,
+          overCashLimit,
+        },
       });
       await addTimeline(
         client,

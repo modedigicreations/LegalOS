@@ -13,6 +13,7 @@ const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
     { href: '/workspace/matters', label: 'Matters' },
     { href: '/workspace/court', label: 'Court diary' },
     { href: '/workspace/evidence', label: 'Evidence & bundles' },
+    { href: '/workspace/signatures', label: 'Signatures' },
     { href: '/workspace/property', label: 'Completions' },
     { href: '/workspace/cac', label: 'Company secretarial' },
     { href: '/workspace/deadlines', label: 'Deadlines' },
@@ -25,6 +26,7 @@ const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
   ],
   PORTAL: [
     { href: '/portal', label: 'My matters' },
+    { href: '/portal/signatures', label: 'To sign' },
     { href: '/portal/account', label: 'Account' },
   ],
   PLATFORM: [

@@ -8,6 +8,8 @@ import { useCan } from '@/lib/client/hooks';
 import { ActionStatus, Check, Disclosure, Empty, Field, Loading, Notice, formatDate, useAction, useApiQuery } from '@/components/ui';
 import type { CertificateView, EvidenceOverview } from '@/components/evidence/types';
 import type { TabProps } from './common';
+import { SignerPicker, type SignerPick } from './SignaturesTab';
+import type { MatterSignatures } from '@/components/signatures/types';
 
 const lagosToday = () => new Date(Date.now() + 3_600_000).toISOString().slice(0, 10);
 
@@ -127,6 +129,53 @@ function PrepareCertificate({ matterId, data, onDone }: { matterId: string; data
   );
 }
 
+/** Sends a final certificate for electronic signature; once signed it becomes the signed copy. */
+function ESignCertificate({ matterId, certificateId, onDone }: { matterId: string; certificateId: string; onDone: () => Promise<void> }) {
+  const { api } = useSession();
+  const [open, setOpen] = useState(false);
+  const opts = useApiQuery<MatterSignatures>(open ? `matters/${matterId}/signatures` : null);
+  const action = useAction({ persist: true });
+  const [signers, setSigners] = useState<SignerPick[]>([]);
+  const pending = opts.data?.requests.find((r) => r.certificateId === certificateId && r.status === 'PENDING');
+  return (
+    <details className="disclosure" onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
+      <summary>Send for electronic signature</summary>
+      <div className="body">
+        {opts.loading && !opts.data ? <Loading /> : null}
+        {pending ? (
+          <p className="hint">
+            Waiting for signature. Follow it on the <Link href={`/workspace/matters/${matterId}?tab=signatures`}>Signatures</Link> tab.
+          </p>
+        ) : opts.data ? (
+          <>
+            <p className="hint">
+              LegalOS turns the certificate into a PDF and sends it. Clients sign in their portal. When it is signed, it becomes the
+              signed copy. Courts may still ask for a certificate signed in ink; check your court&apos;s practice.
+            </p>
+            <ActionStatus error={action.error} message={action.message} />
+            <SignerPicker data={opts.data} value={signers} onChange={setSigners} />
+            <button
+              type="button"
+              className="btn btn-small"
+              disabled={action.busy || !signers.length}
+              onClick={() =>
+                void action.run(async () => {
+                  await api(`matters/${matterId}/evidence/certificates/${certificateId}/signature-request`, { body: { signers } });
+                  setSigners([]);
+                  await Promise.all([opts.reload(), onDone()]);
+                  return 'Certificate sent for signature.';
+                })
+              }
+            >
+              Send for signature
+            </button>
+          </>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
 function CertificateActions({ matterId, c, data, onDone }: { matterId: string; c: CertificateView; data: EvidenceOverview; onDone: () => Promise<void> }) {
   const { api } = useSession();
   const action = useAction({ persist: true });
@@ -152,6 +201,7 @@ function CertificateActions({ matterId, c, data, onDone }: { matterId: string; c
           Finalise and lock
         </button>
       ) : null}
+      {c.status === 'FINAL' && !c.signedCopyVersionId ? <ESignCertificate matterId={matterId} certificateId={c.id} onDone={onDone} /> : null}
       {c.status === 'FINAL' && !c.signedCopyVersionId ? (
         <div className="money-row" style={{ justifyContent: 'flex-start', alignItems: 'flex-end' }}>
           <Field label="Signed copy (upload it to Documents first)">

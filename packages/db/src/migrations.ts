@@ -2895,3 +2895,220 @@ CREATE POLICY court_bundle_items_workspace ON court_bundle_items
   FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
   WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
 `;
+
+export const LEGALOS_SIGNATURES_SQL = `
+-- Electronic signatures on PDFs in the Matter Vault. Each request pins one
+-- exact document version (by id and SHA-256). Signers are LegalOS users:
+-- firm staff, or clients through their portal.
+CREATE TABLE IF NOT EXISTS signature_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  document_id uuid NOT NULL REFERENCES documents(id),
+  source_version_id uuid NOT NULL REFERENCES document_versions(id),
+  source_sha256 char(64) NOT NULL,
+  title text NOT NULL CHECK (char_length(title) BETWEEN 2 AND 200),
+  message text CHECK (message IS NULL OR char_length(message) <= 1000),
+  sequential boolean NOT NULL DEFAULT false,
+  certificate_id uuid REFERENCES evidence_certificates(id),
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','COMPLETED','DECLINED','CANCELLED')),
+  signed_version_id uuid REFERENCES document_versions(id),
+  signed_sha256 char(64),
+  completed_at timestamptz,
+  closed_reason text,
+  closed_by_user_id uuid REFERENCES users(id),
+  closed_at timestamptz,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((status = 'COMPLETED') = (completed_at IS NOT NULL AND signed_version_id IS NOT NULL AND signed_sha256 IS NOT NULL)),
+  CHECK ((status IN ('DECLINED','CANCELLED')) = (closed_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS signature_requests_matter_idx ON signature_requests (matter_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS signature_requests_document_idx ON signature_requests (document_id) WHERE status = 'PENDING';
+
+CREATE TABLE IF NOT EXISTS signature_signers (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  request_id uuid NOT NULL REFERENCES signature_requests(id) ON DELETE CASCADE,
+  position integer NOT NULL CHECK (position BETWEEN 1 AND 10),
+  signer_kind text NOT NULL CHECK (signer_kind IN ('STAFF','CLIENT')),
+  signer_user_id uuid NOT NULL REFERENCES users(id),
+  display_name text NOT NULL,
+  email text NOT NULL,
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SIGNED','DECLINED')),
+  typed_name text,
+  signature_png bytea,
+  signed_sha256 char(64),
+  auth_method text CHECK (auth_method IS NULL OR auth_method IN ('PORTAL_SIGN_IN','STAFF_AUTHENTICATOR')),
+  consent_text text,
+  ip_address text,
+  user_agent text,
+  acted_at timestamptz,
+  decline_reason text,
+  UNIQUE (request_id, position),
+  UNIQUE (request_id, signer_user_id),
+  CHECK (status <> 'SIGNED' OR (typed_name IS NOT NULL AND signed_sha256 IS NOT NULL AND auth_method IS NOT NULL
+                                AND consent_text IS NOT NULL AND acted_at IS NOT NULL)),
+  CHECK (status <> 'DECLINED' OR (acted_at IS NOT NULL AND char_length(coalesce(decline_reason, '')) >= 3)),
+  CHECK (signature_png IS NULL OR octet_length(signature_png) <= 262144)
+);
+CREATE INDEX IF NOT EXISTS signature_signers_user_idx ON signature_signers (signer_user_id) WHERE status = 'PENDING';
+
+-- True when the signed-in user is a signer on the request. SECURITY DEFINER
+-- so portal policies can use it without recursing through RLS.
+CREATE OR REPLACE FUNCTION is_signature_signer(p_request_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT app_user_id() IS NOT NULL AND EXISTS (
+    SELECT 1 FROM signature_signers s WHERE s.request_id = p_request_id AND s.signer_user_id = app_user_id()
+  );
+$$;
+
+-- A closed request never changes. Only the system completes a request.
+CREATE OR REPLACE FUNCTION signature_requests_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF OLD.status <> 'PENDING' THEN
+    RAISE EXCEPTION 'SIGNATURE_CLOSED: a finished, declined or cancelled request cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF (NEW.tenant_id, NEW.matter_id, NEW.document_id, NEW.source_version_id, NEW.source_sha256, NEW.title, NEW.message,
+      NEW.sequential, NEW.certificate_id, NEW.created_by_user_id, NEW.created_at)
+     IS DISTINCT FROM
+     (OLD.tenant_id, OLD.matter_id, OLD.document_id, OLD.source_version_id, OLD.source_sha256, OLD.title, OLD.message,
+      OLD.sequential, OLD.certificate_id, OLD.created_by_user_id, OLD.created_at) THEN
+    RAISE EXCEPTION 'SIGNATURE_CLOSED: what is being signed cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.status = 'COMPLETED' THEN
+    IF app_mode() <> 'SYSTEM' THEN
+      RAISE EXCEPTION 'SIGNATURE_CLOSED: only LegalOS completes a request' USING ERRCODE = 'check_violation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM signature_signers s WHERE s.request_id = NEW.id AND s.status <> 'SIGNED') THEN
+      RAISE EXCEPTION 'SIGNATURE_CLOSED: not everyone has signed' USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS signature_requests_guard_trg ON signature_requests;
+CREATE TRIGGER signature_requests_guard_trg BEFORE UPDATE ON signature_requests
+  FOR EACH ROW EXECUTE FUNCTION signature_requests_guard();
+
+-- A signer row is set once, by that signer, while the request is open.
+CREATE OR REPLACE FUNCTION signature_signers_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+DECLARE
+  v_status text;
+BEGIN
+  SELECT status INTO v_status FROM signature_requests WHERE id = COALESCE(NEW.request_id, OLD.request_id);
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'SIGNATURE_CLOSED: signers cannot be removed; cancel the request' USING ERRCODE = 'check_violation';
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'PENDING' THEN
+      RAISE EXCEPTION 'SIGNATURE_CLOSED: a signer starts as pending' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF v_status IS DISTINCT FROM 'PENDING' OR OLD.status <> 'PENDING' THEN
+    RAISE EXCEPTION 'SIGNATURE_CLOSED: this signature cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF (NEW.tenant_id, NEW.matter_id, NEW.request_id, NEW.position, NEW.signer_kind, NEW.signer_user_id, NEW.display_name, NEW.email)
+     IS DISTINCT FROM
+     (OLD.tenant_id, OLD.matter_id, OLD.request_id, OLD.position, OLD.signer_kind, OLD.signer_user_id, OLD.display_name, OLD.email) THEN
+    RAISE EXCEPTION 'SIGNATURE_CLOSED: the signer cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.signer_user_id IS DISTINCT FROM app_user_id() THEN
+    RAISE EXCEPTION 'SIGNATURE_CLOSED: only the signer can sign or decline' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+DROP TRIGGER IF EXISTS signature_signers_guard_trg ON signature_signers;
+CREATE TRIGGER signature_signers_guard_trg BEFORE INSERT OR UPDATE OR DELETE ON signature_signers
+  FOR EACH ROW EXECUTE FUNCTION signature_signers_guard();
+
+ALTER TABLE signature_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE signature_requests FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS signature_requests_workspace ON signature_requests;
+CREATE POLICY signature_requests_workspace ON signature_requests
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS signature_requests_portal ON signature_requests;
+CREATE POLICY signature_requests_portal ON signature_requests
+  FOR SELECT USING (app_mode() = 'PORTAL' AND can_portal_access_matter(matter_id) AND is_signature_signer(id));
+DROP POLICY IF EXISTS signature_requests_portal_decline ON signature_requests;
+CREATE POLICY signature_requests_portal_decline ON signature_requests
+  FOR UPDATE USING (app_mode() = 'PORTAL' AND can_portal_access_matter(matter_id) AND is_signature_signer(id))
+  WITH CHECK (app_mode() = 'PORTAL' AND status = 'DECLINED');
+DROP POLICY IF EXISTS signature_requests_system ON signature_requests;
+CREATE POLICY signature_requests_system ON signature_requests
+  FOR ALL USING (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id());
+
+ALTER TABLE signature_signers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE signature_signers FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS signature_signers_workspace ON signature_signers;
+CREATE POLICY signature_signers_workspace ON signature_signers
+  FOR ALL USING (can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (can_workspace_access_matter(tenant_id, matter_id));
+DROP POLICY IF EXISTS signature_signers_portal ON signature_signers;
+CREATE POLICY signature_signers_portal ON signature_signers
+  FOR SELECT USING (app_mode() = 'PORTAL' AND can_portal_access_matter(matter_id) AND is_signature_signer(request_id));
+DROP POLICY IF EXISTS signature_signers_portal_sign ON signature_signers;
+CREATE POLICY signature_signers_portal_sign ON signature_signers
+  FOR UPDATE USING (app_mode() = 'PORTAL' AND signer_user_id = app_user_id() AND can_portal_access_matter(matter_id))
+  WITH CHECK (app_mode() = 'PORTAL' AND signer_user_id = app_user_id());
+DROP POLICY IF EXISTS signature_signers_system ON signature_signers;
+CREATE POLICY signature_signers_system ON signature_signers
+  FOR SELECT USING (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id());
+
+-- Completing a request: LegalOS (SYSTEM mode) adds the signed PDF as the next
+-- version of the same document, and nothing else.
+DROP POLICY IF EXISTS documents_system_signature ON documents;
+CREATE POLICY documents_system_signature ON documents
+  FOR SELECT USING (
+    app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id()
+    AND EXISTS (SELECT 1 FROM signature_requests r WHERE r.document_id = documents.id AND r.status = 'PENDING')
+  );
+DROP POLICY IF EXISTS documents_system_signature_update ON documents;
+CREATE POLICY documents_system_signature_update ON documents
+  FOR UPDATE USING (
+    app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id()
+    AND EXISTS (SELECT 1 FROM signature_requests r WHERE r.document_id = documents.id AND r.status = 'PENDING')
+  )
+  WITH CHECK (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id());
+DROP POLICY IF EXISTS document_versions_system_signature ON document_versions;
+CREATE POLICY document_versions_system_signature ON document_versions
+  FOR SELECT USING (
+    app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id()
+    AND EXISTS (SELECT 1 FROM signature_requests r WHERE r.document_id = document_versions.document_id AND r.status = 'PENDING')
+  );
+DROP POLICY IF EXISTS document_versions_system_signature_insert ON document_versions;
+CREATE POLICY document_versions_system_signature_insert ON document_versions
+  FOR INSERT WITH CHECK (
+    app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id()
+    AND EXISTS (SELECT 1 FROM signature_requests r
+                 WHERE r.document_id = document_versions.document_id
+                   AND r.source_version_id = document_versions.parent_version_id
+                   AND r.status = 'PENDING')
+  );
+-- A signed s.84 certificate becomes its signed copy.
+DROP POLICY IF EXISTS evidence_certificates_system_signature ON evidence_certificates;
+CREATE POLICY evidence_certificates_system_signature ON evidence_certificates
+  FOR SELECT USING (
+    app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id()
+    AND EXISTS (SELECT 1 FROM signature_requests r WHERE r.certificate_id = evidence_certificates.id AND r.status = 'PENDING')
+  );
+DROP POLICY IF EXISTS evidence_certificates_system_signature_update ON evidence_certificates;
+CREATE POLICY evidence_certificates_system_signature_update ON evidence_certificates
+  FOR UPDATE USING (
+    app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id()
+    AND EXISTS (SELECT 1 FROM signature_requests r WHERE r.certificate_id = evidence_certificates.id AND r.status = 'PENDING')
+  )
+  WITH CHECK (app_mode() = 'SYSTEM' AND tenant_id = app_tenant_id());
+`;

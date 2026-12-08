@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const OUT = process.env.E2E_SHOTS ?? mkdtempSync(path.join(os.tmpdir(), 'legalos-e2e-shots-'));
@@ -733,6 +734,60 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await page.locator('.notice-ok', { hasText: 'Sharing updated' }).waitFor({ timeout: 10000 }).catch(() => {});
   check('document shared to portal', (await page.locator('.notice-ok', { hasText: 'Sharing updated' }).count()) === 1);
 
+  // ---------- electronic signature: the firm sends a PDF, the partner signs ----------
+  async function drawSignature() {
+    const pad = page.locator('[data-testid="signature-pad"]').first();
+    await pad.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    const box = await pad.boundingBox();
+    await page.mouse.move(box.x + 20, box.y + box.height * 0.6);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i++) await page.mouse.move(box.x + 20 + i * 18, box.y + box.height * (0.6 - 0.25 * Math.sin(i / 2)));
+    await page.mouse.up();
+    check('signature drawn on the pad', (await page.getByText('Signature drawn.').count()) === 1);
+  }
+  {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    doc.addPage([595, 842]).drawText('CONTRACT OF SALE - 14 Bourdillon Road, Ikoyi', { x: 60, y: 760, size: 14, font });
+    const salePdf = Buffer.from(await doc.save());
+    await page.goto(`${matterUrl}?tab=documents`);
+    await openDetails('Upload a document');
+    await page.getByLabel('File', { exact: false }).first().setInputFiles({ name: 'contract-of-sale.pdf', mimeType: 'application/pdf', buffer: salePdf });
+    await page.getByLabel('Title', { exact: true }).fill('Contract of sale');
+    await page.getByLabel('Category', { exact: true }).selectOption('CONTRACT_OF_SALE');
+    await page.getByLabel('Who can see it', { exact: true }).first().selectOption('ALL_PORTAL_PARTIES');
+    await page.getByRole('button', { name: 'Upload to vault' }).click();
+    await stepUpIfAsked(secret);
+    await page.locator('.notice-ok', { hasText: 'Stored as version 1' }).waitFor();
+
+    await page.goto(`${matterUrl}?tab=signatures`);
+    await openDetails('Send a document for signature');
+    await page.getByLabel('Document (PDF)', { exact: true }).selectOption({ label: 'Contract of sale · v1' });
+    await page.getByRole('checkbox', { name: 'Ngozi Okafor (firm)' }).check();
+    await page.getByRole('checkbox', { name: 'Chinedu Eze (client)' }).check();
+    check('signing order shown', /Ngozi Okafor → Chinedu Eze/.test(await page.locator('fieldset').filter({ hasText: 'Who signs' }).innerText()));
+    await page.getByRole('checkbox', { name: /Sign in this order/ }).check();
+    await shot('12a-signature-request');
+    await noOverflow('signature request form');
+    await page.getByRole('button', { name: 'Send for signature' }).click();
+    await page.locator('.flash', { hasText: 'Sent for signature' }).waitFor();
+
+    const form = page.locator('[data-testid="sign-form"]');
+    await form.waitFor();
+    const [pdfDl] = await Promise.all([page.waitForEvent('download'), form.getByRole('button', { name: 'Download the PDF' }).click()]);
+    check('signer downloads the PDF before signing', pdfDl.suggestedFilename() === 'contract-of-sale.pdf', pdfDl.suggestedFilename());
+    check('signer name is filled in', (await form.getByLabel('Your full name', { exact: true }).inputValue()) === 'Ngozi Okafor');
+    await drawSignature();
+    await form.getByRole('checkbox', { name: /I agree to sign this document electronically/ }).check();
+    await form.getByLabel('Authenticator code', { exact: true }).fill(await freshCode(secret, 'stepup'));
+    await shot('12b-sign-form');
+    await noOverflow('sign form');
+    await form.getByRole('button', { name: 'Sign', exact: true }).click();
+    await page.locator('.flash', { hasText: 'Signed. Waiting for the others' }).waitFor();
+    const reqText = await page.locator('[data-testid="signature-request"]').first().innerText();
+    check('partner signed, client still to sign', /Ngozi Okafor[\s\S]*Signed/.test(reqText) && /Chinedu Eze[\s\S]*Waiting/.test(reqText), reqText.slice(0, 200));
+  }
+
   // ---------- client updates (portal + WhatsApp) ----------
   {
     await page.goto(`${matterUrl}?tab=updates`);
@@ -904,6 +959,32 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   }
   await shot('20-portal-matter');
   await noOverflow('portal matter');
+
+  // ---------- the client signs in the portal ----------
+  {
+    await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'To sign', exact: true }).click();
+    await page.getByRole('heading', { level: 1, name: 'Documents to sign' }).waitFor();
+    await page.locator('[data-testid="portal-to-sign"] a', { hasText: 'Contract of sale' }).click();
+    await page.getByRole('heading', { level: 1, name: 'Contract of sale' }).waitFor();
+    const form = page.locator('[data-testid="sign-form"]');
+    check('client cannot sign before opening the document', await form.getByRole('button', { name: 'Sign', exact: true }).isDisabled());
+    const [dl] = await Promise.all([page.waitForEvent('download'), form.getByRole('button', { name: 'Download the PDF' }).click()]);
+    check('client downloads the PDF to read', dl.suggestedFilename().endsWith('.pdf'));
+    await form.getByLabel('Your full name', { exact: true }).fill('Chinedu Eze');
+    await drawSignature();
+    await form.getByRole('checkbox', { name: /I agree to sign this document electronically/ }).check();
+    check('clients are not asked for an authenticator code', (await form.getByLabel('Authenticator code').count()) === 0);
+    await shot('20a-portal-sign');
+    await noOverflow('portal sign');
+    await form.getByRole('button', { name: 'Sign', exact: true }).click();
+    await page.locator('.flash', { hasText: 'Everyone has signed' }).waitFor();
+    const [signed] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Download the signed PDF' }).click()]);
+    check('client downloads the signed PDF', signed.suggestedFilename() === 'contract-of-sale-signed.pdf', signed.suggestedFilename());
+    const signedPdf = await PDFDocument.load(await (await import('node:fs/promises')).readFile(await signed.path()));
+    check('signed PDF has a signing certificate page', signedPdf.getPageCount() === 2, String(signedPdf.getPageCount()));
+    await shot('20b-portal-signed');
+    await noOverflow('portal signed');
+  }
   await page.getByRole('link', { name: 'Account' }).click();
   await page.getByRole('heading', { name: 'Change password' }).waitFor();
   await shot('21-portal-account');
@@ -960,6 +1041,17 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     (await page.locator('.flash', { hasText: 'Moved into the vault' }).count()) === 1,
   );
   await shot('23-intake-reviewed');
+
+  {
+    await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Signatures', exact: true }).click();
+    await page.getByRole('heading', { level: 1, name: 'Signatures' }).waitFor();
+    const done = await page.locator('[data-testid="signatures-done"]').innerText();
+    check('firm sees the signed contract', /Contract of sale/.test(done) && /Signed by everyone/.test(done), done.slice(0, 200));
+    await shot('23a-signatures-firm');
+    await noOverflow('signatures firm page');
+    await page.goto(`${matterUrl}?tab=documents`);
+    check('signed PDF is the new version in the vault', (await page.locator('text=contract-of-sale-signed.pdf').count()) >= 1 || /v2/.test(await page.locator('#vault ~ ul > li', { hasText: 'Contract of sale' }).innerText()));
+  }
 
   // ---------- the firm confirms the transfer against its statement ----------
   {

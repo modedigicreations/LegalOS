@@ -5,7 +5,7 @@ import { SiteFooter, SiteHeader } from '@/components/landing/SiteChrome';
 export const metadata: Metadata = {
   title: 'LegalOS — practice management for Nigerian law firms',
   description:
-    'Court diary, client account, fee notes, s.84 certificates and court bundles, property completions, CAC secretarial, WhatsApp client updates, and conflict checks with client due diligence, in one secure workspace with a client portal.',
+    'Court diary, client account, fee notes, s.84 certificates and court bundles, electronic signatures, property completions, CAC secretarial, WhatsApp client updates, and conflict checks with client due diligence, in one secure workspace with a client portal.',
   alternates: { canonical: '/' },
 };
 
@@ -87,6 +87,7 @@ const MODULES = [
       'A draft certificate under s.84 of the Evidence Act 2011 from your answers, locked once final',
       'Bundles with a cover, an index with page ranges, and every exhibit stamped and numbered',
       'A schedule of document fingerprints at the end, so anyone can check nothing changed',
+      'Send a final certificate for electronic signature; the signed copy files itself',
     ],
   },
   {
@@ -135,6 +136,14 @@ const FEATURES = [
   {
     title: 'A client portal that shows only what you share',
     body: 'Clients follow their matter, see court dates, fee notes and their money statement, and send documents from their phone. Uploads wait in quarantine until your team accepts them.',
+  },
+  {
+    title: 'Electronic signatures built in',
+    body: 'Send a PDF to clients and colleagues to sign from their phone. The signed copy, with a signing certificate, goes straight back into the Matter Vault.',
+  },
+  {
+    title: 'Authenticator set-up by QR code',
+    body: 'Scan once with Google Authenticator, Microsoft Authenticator or 1Password. No typing long keys.',
   },
   {
     title: 'AI that drafts, lawyers that decide',

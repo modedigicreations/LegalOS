@@ -36,6 +36,9 @@ async function forward(req: NextRequest, ctx: RouteContext<'/api/backend/[...pat
   if (auth) headers.authorization = auth;
   const stepUp = req.headers.get('x-step-up-token');
   if (stepUp) headers['x-step-up-token'] = stepUp;
+  // Recorded on electronic signatures, so pass it through (trimmed).
+  const ua = req.headers.get('user-agent');
+  if (ua) headers['user-agent'] = ua.slice(0, 300);
 
   let body: ArrayBuffer | undefined;
   if (req.method !== 'GET') {

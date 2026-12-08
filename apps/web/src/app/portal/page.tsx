@@ -8,6 +8,8 @@ import { useSession } from '@/lib/client/session';
 export default function PortalHome() {
   const { profile } = useSession();
   const { data, error, loading } = useApiQuery<{ matters: Row[] }>('portal/matters');
+  const sigs = useApiQuery<{ requests: Array<{ myTurn: boolean }> }>('portal/signatures');
+  const toSign = (sigs.data?.requests ?? []).filter((r) => r.myTurn).length;
   return (
     <>
       <div className="page-head">
@@ -16,6 +18,12 @@ export default function PortalHome() {
           <p>{profile?.user.email}</p>
         </div>
       </div>
+      {toSign ? (
+        <Notice tone="warn">
+          {toSign === 1 ? 'A document is' : `${toSign} documents are`} waiting for your signature.{' '}
+          <Link href="/portal/signatures">Review and sign</Link>
+        </Notice>
+      ) : null}
       <section className="card">
         {error ? <Notice tone="error">{error}</Notice> : null}
         {loading && !data ? <Loading /> : null}

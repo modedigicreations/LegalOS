@@ -53,7 +53,7 @@ const REPLACEMENTS: Record<string, string> = {
 };
 
 /** Standard PDF fonts only cover Latin-1; replace anything else so a stray character never breaks the build. */
-function safe(text: string): string {
+export function safe(text: string): string {
   let out = '';
   for (const ch of text) {
     if (REPLACEMENTS[ch] !== undefined) out += REPLACEMENTS[ch];
@@ -66,7 +66,7 @@ function safe(text: string): string {
   return out;
 }
 
-function wrap(text: string, font: PDFFont, size: number, width: number): string[] {
+export function wrap(text: string, font: PDFFont, size: number, width: number): string[] {
   const out: string[] = [];
   for (const raw of safe(text).split(/\r?\n/)) {
     const indent = raw.match(/^ */)![0];
@@ -94,7 +94,7 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
   return out;
 }
 
-function truncate(text: string, font: PDFFont, size: number, width: number): string {
+export function truncate(text: string, font: PDFFont, size: number, width: number): string {
   let s = safe(text);
   if (font.widthOfTextAtSize(s, size) <= width) return s;
   while (s.length > 1 && font.widthOfTextAtSize(`${s}...`, size) > width) s = s.slice(0, -1);
@@ -102,7 +102,7 @@ function truncate(text: string, font: PDFFont, size: number, width: number): str
 }
 
 /** Lays text out over as many A4 pages as needed. */
-function textPages(doc: PDFDocument, text: string, font: PDFFont, bold: PDFFont, size = 10.5, heading?: string): PDFPage[] {
+export function textPages(doc: PDFDocument, text: string, font: PDFFont, bold: PDFFont, size = 10.5, heading?: string): PDFPage[] {
   const pages: PDFPage[] = [];
   const width = A4[0] - MARGIN * 2;
   const lines = wrap(text, font, size, width);

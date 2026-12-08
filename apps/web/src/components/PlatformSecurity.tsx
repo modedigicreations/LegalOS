@@ -1,5 +1,7 @@
 'use client';
 
+import { AuthenticatorSetup } from './AuthenticatorSetup';
+
 import { useState } from 'react';
 import { useSession } from '@/lib/client/session';
 import { ActionStatus, Field, useAction } from './ui';
@@ -47,7 +49,7 @@ export function PlatformMfaCard({ onEnabled }: { onEnabled: () => void }) {
             })
           }
         >
-          Show setup key
+          Show QR code
         </button>
       ) : (
         <form
@@ -60,13 +62,8 @@ export function PlatformMfaCard({ onEnabled }: { onEnabled: () => void }) {
             });
           }}
         >
-          <p>Add this key to your authenticator app, then enter the 6-digit code it shows.</p>
-          <p className="mono" aria-label="Authenticator setup key" data-secret={setup.totpSecretBase32}>
-            {setup.totpSecretBase32.replace(/(.{4})/g, '$1 ').trim()}
-          </p>
-          <p className="hint">
-            On a phone, <a href={setup.otpAuthUri}>open it in your authenticator app</a>.
-          </p>
+          <AuthenticatorSetup secret={setup.totpSecretBase32} uri={setup.otpAuthUri} />
+          <p>Then enter the 6-digit code the app shows.</p>
           <Field label="Authenticator code">
             <input
               inputMode="numeric"

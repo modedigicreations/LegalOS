@@ -13,6 +13,7 @@ import { MilestonesTab } from '@/components/matter/MilestonesTab';
 import { DeadlinesTab } from '@/components/matter/DeadlinesTab';
 import { CourtTab } from '@/components/matter/CourtTab';
 import { EvidenceTab } from '@/components/matter/EvidenceTab';
+import { SignaturesTab } from '@/components/matter/SignaturesTab';
 import { CompletionTab } from '@/components/matter/CompletionTab';
 import { CacTab } from '@/components/matter/CacTab';
 import { UpdatesTab } from '@/components/matter/UpdatesTab';
@@ -27,6 +28,7 @@ import { ActivityTab } from '@/components/matter/ActivityTab';
 const TABS = [
   { id: 'overview', label: 'Overview' },
   { id: 'documents', label: 'Documents' },
+  { id: 'signatures', label: 'Signatures' },
   { id: 'completion', label: 'Completion', propertyOnly: true },
   { id: 'diligence', label: 'Due diligence', propertyOnly: true },
   { id: 'milestones', label: 'Milestones & payments' },
@@ -115,6 +117,7 @@ function MatterInner() {
       </nav>
       {tab === 'overview' ? <OverviewTab {...props} /> : null}
       {tab === 'documents' ? <DocumentsTab {...props} /> : null}
+      {tab === 'signatures' ? <SignaturesTab {...props} /> : null}
       {tab === 'diligence' ? <DiligenceTab {...props} /> : null}
       {tab === 'milestones' ? <MilestonesTab {...props} /> : null}
       {tab === 'court' ? <CourtTab {...props} /> : null}

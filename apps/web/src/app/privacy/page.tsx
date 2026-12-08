@@ -96,6 +96,12 @@ export default function PrivacyPage() {
             of funds, and who owns or controls a company.
           </li>
           <li>
+            <strong>Electronic signatures:</strong> when someone signs a document in LegalOS, the name they type, the
+            signature they draw (if any), the time, how they were identified, the IP address and browser they used, and the
+            fingerprint of the document they signed. These details are printed on the signing certificate added to the signed
+            PDF, which the firm and the other signers can see.
+          </li>
+          <li>
             <strong>WhatsApp details:</strong> the mobile number a client or party gives for updates, how and when they
             agreed, and whether they have turned updates off.
           </li>

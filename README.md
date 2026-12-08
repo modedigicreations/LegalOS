@@ -46,6 +46,12 @@ hold the session and forward API calls:
   `X-Step-Up-Token`; session endpoints are not reachable through it. When the API asks
   for MFA step-up, the page prompts for an authenticator code and retries.
 
+Authenticator set-up shows a QR code to scan (drawn in the browser; the key never
+leaves it), with the key and an `otpauth://` link as fallbacks. This applies on
+registration, platform set-up, the staff invite notice, and **Security** for staff
+who have not yet turned two-step sign-in on (`GET /api/v1/auth/mfa/setup`, refused
+once it is on).
+
 Settings:
 
 | Variable | Where | Default | Purpose |
@@ -179,6 +185,22 @@ Permissions: `fee:read` to see fee notes; `fee:manage` to issue them, record pay
 ## s.84 certificates and court bundles
 
 Open a matter and choose **Evidence & bundles**. You need `vault:upload` to make changes. Anyone with `vault:read` can view and download.
+
+**Evidence & bundles** in the sidebar lists every certificate and bundle across the firm. It shows drafts, final certificates still waiting for a signed copy, and bundles in progress or finished. Each row links to its matter. Restricted matters you cannot open, and matters you are walled off from, are left out.
+
+### Electronic signatures
+
+Open a matter and choose **Signatures**, then **Send a document for signature**. Pick a PDF from the Matter Vault and tick who signs: clients on the matter (through their portal) and colleagues who can open the matter. Tick **Sign in this order** if each person should wait for the one before. A client can only be asked to sign a document that is shared with them in their portal.
+
+- Each signer downloads and reads the exact PDF (its SHA-256 fingerprint is shown), types their name, can draw a signature, and agrees to sign electronically. Staff also enter their authenticator code.
+- When the last person signs, LegalOS adds a footer to every page and a signing certificate at the end, listing each signer, the time, how they were identified, their IP address and the document fingerprint. The signed PDF is saved as the next version of the same document.
+- A signer can decline with a reason; anyone with `vault:upload` can cancel a request that is still open. A finished, declined or cancelled request never changes.
+- A final s.84 certificate can be sent for signature from **Evidence & bundles**. LegalOS turns it into a PDF, shares it with the client signers, and attaches the signed PDF as the certificate's signed copy.
+- **Signatures** in the sidebar shows what is waiting for you and everything out for signature across the firm. Clients see **To sign** in their portal.
+- The database enforces that only the named signer can sign their line, and only LegalOS can mark a request complete.
+
+Electronic signatures are recognised in Nigeria (Evidence Act 2011 s.93; Cybercrimes Act 2015 s.17), but not for every document: wills and other testamentary documents, birth and death certificates, and, on some readings, court processes and affidavits are excluded. LegalOS shows this warning; the firm decides.
+
 
 - **s.84 certificate:** pick the computer-generated documents from the Matter Vault. Enter who signs, what the computer was used for, the period, the devices, how the documents were produced, and whether the computer worked properly. LegalOS drafts the certificate to cover s.84(2)(a) to (d) and s.84(4) of the Evidence Act 2011. It lists each document by its SHA-256 fingerprint.
   - **Finalise and lock** dates the certificate and fixes the wording. The database refuses later edits.

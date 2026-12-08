@@ -68,3 +68,33 @@ export interface BundleDetail {
 }
 
 export const shortHash = (h: string) => `${h.slice(0, 10)}…${h.slice(-6)}`;
+
+export interface FirmEvidenceOverview {
+  certificates: Array<{
+    id: string;
+    matterId: string;
+    matterReference: string;
+    matterTitle: string;
+    status: 'DRAFT' | 'FINAL' | 'WITHDRAWN';
+    signatoryName: string | null;
+    documentCount: number;
+    dated: string | null;
+    signedCopyStored: boolean;
+    finalizedAt: string | null;
+    createdAt: string;
+  }>;
+  bundles: Array<{
+    id: string;
+    matterId: string;
+    matterReference: string;
+    matterTitle: string;
+    title: string;
+    courtName: string | null;
+    suitNumber: string | null;
+    status: 'DRAFT' | 'FINAL';
+    totalPages: number | null;
+    items: number;
+    finalizedAt: string | null;
+    createdAt: string;
+  }>;
+}

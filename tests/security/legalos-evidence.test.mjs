@@ -311,6 +311,39 @@ describe('LegalOS electronic evidence', () => {
     );
   });
 
+  it('lists certificates and bundles firm-wide, without other firms, clients or restricted matters', async () => {
+    const mine = await get('/api/v1/evidence/overview');
+    assert.equal(mine.status, 200, JSON.stringify(mine.body));
+    const cert = mine.body.certificates.find((c) => c.id === certId);
+    assert.ok(cert, 'own certificate listed');
+    assert.equal(cert.matterId, matterId);
+    assert.ok(cert.matterReference, 'matter reference included');
+    assert.equal(cert.status, 'WITHDRAWN');
+    assert.ok(!('text' in cert) && !('inputs' in cert), 'no certificate wording in the firm list');
+    const bundle = mine.body.bundles.find((b) => b.id === bundleId);
+    assert.ok(bundle && bundle.status === 'FINAL' && bundle.items >= 1 && bundle.totalPages > 0, JSON.stringify(bundle));
+
+    const other = await get('/api/v1/evidence/overview', otherFirmAuth);
+    assert.equal(other.status, 200);
+    assert.deepEqual(other.body, { certificates: [], bundles: [] });
+    assert.ok((await get('/api/v1/evidence/overview', clientAuth)).status >= 401);
+
+    // Restrict the matter: finance (not on its team) no longer sees its evidence.
+    const before = await get('/api/v1/evidence/overview', financeAuth);
+    assert.equal(before.status, 200);
+    assert.ok(before.body.certificates.some((c) => c.matterId === matterId), 'visible while unrestricted');
+    await adminPool.query('UPDATE matters SET is_restricted = true WHERE id = $1', [matterId]);
+    try {
+      const hidden = await get('/api/v1/evidence/overview', financeAuth);
+      assert.equal(hidden.status, 200);
+      assert.ok(!hidden.body.certificates.some((c) => c.matterId === matterId), 'certificates hidden');
+      assert.ok(!hidden.body.bundles.some((b) => b.matterId === matterId), 'bundles hidden');
+      assert.ok((await get('/api/v1/evidence/overview')).body.certificates.some((c) => c.id === certId), 'creator still sees them');
+    } finally {
+      await adminPool.query('UPDATE matters SET is_restricted = false WHERE id = $1', [matterId]);
+    }
+  });
+
   it('keeps firms and clients out', async () => {
     assert.equal((await get(ev(), otherFirmAuth)).status, 404);
     assert.equal((await get(ev(`/bundles/${bundleId}/download`), otherFirmAuth)).status, 404);

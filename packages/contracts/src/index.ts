@@ -912,3 +912,4 @@ export * from './property.js';
 export * from './cac.js';
 export * from './client-updates.js';
 export * from './compliance.js';
+export * from './signatures.js';

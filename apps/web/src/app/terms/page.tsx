@@ -168,6 +168,13 @@ export default function TermsPage() {
           certificate is wording for a lawyer to settle and a proper person to sign; whether it satisfies the Evidence Act
           and a particular court is for you. Court bundles are built from the documents you choose, in the order you set.
         </p>
+        <p>
+          Electronic signatures in LegalOS record who signed, when, how they were identified and exactly which document
+          they signed. Whether a document may be signed electronically, and whether a signature is enough for a particular
+          purpose or court, is for you. Some documents, such as wills, cannot be signed this way. LegalOS checks the identity
+          of a signer only by their LegalOS sign-in (and, for staff, their authenticator code); it does not verify
+          identity documents.
+        </p>
       </section>
 
       <section id="money" aria-labelledby="money-h">

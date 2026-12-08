@@ -5,6 +5,7 @@ import { CourtModule } from './court/court.module.js';
 import { ClientMoneyModule } from './client-money/client-money.module.js';
 import { FeeNotesModule } from './fee-notes/fee-notes.module.js';
 import { EvidenceModule } from './evidence/evidence.module.js';
+import { SignaturesModule } from './signatures/signatures.module.js';
 import { PropertyCompletionModule } from './property/property.module.js';
 import { CacModule } from './cac/cac.module.js';
 import { ClientUpdatesModule } from './client-updates/client-updates.module.js';
@@ -35,7 +36,7 @@ export class HealthController {
   imports: [
     SecurityModule,
     AuthModule,
-    AccountModule, CourtModule, ClientMoneyModule, FeeNotesModule, EvidenceModule, PropertyCompletionModule, CacModule, ClientUpdatesModule, ComplianceModule,
+    AccountModule, CourtModule, ClientMoneyModule, FeeNotesModule, EvidenceModule, SignaturesModule, PropertyCompletionModule, CacModule, ClientUpdatesModule, ComplianceModule,
     MattersModule,
     ObligationsModule,
     ContractsModule,

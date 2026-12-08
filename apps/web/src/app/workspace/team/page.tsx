@@ -1,5 +1,7 @@
 'use client';
 
+import { AuthenticatorSetup } from '@/components/AuthenticatorSetup';
+
 import { useState } from 'react';
 import { LegalModuleSchema, StaffRoleSchema } from '@legalos/contracts';
 import { useSession } from '@/lib/client/session';
@@ -9,7 +11,7 @@ import { ActionStatus, Disclosure, Field, Loading, Notice, Options, humanize, us
 function InviteForm({ onDone }: { onDone: () => Promise<void> }) {
   const { api } = useSession();
   const [f, setF] = useState({ fullName: '', email: '', staffRole: 'LAWYER', password: '' });
-  const [secret, setSecret] = useState<{ email: string; key: string | null; linked: boolean } | null>(null);
+  const [secret, setSecret] = useState<{ email: string; key: string | null; uri: string | null; linked: boolean } | null>(null);
   const action = useAction();
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF((s) => ({ ...s, [k]: e.target.value }));
   return (
@@ -20,13 +22,12 @@ function InviteForm({ onDone }: { onDone: () => Promise<void> }) {
           {secret.linked
             ? 'already had a LegalOS account and has been added to this workspace with their existing password.'
             : 'can now sign in with the temporary password you set.'}
-          {secret.key ? (
+          {secret.key && secret.uri ? (
             <>
               {' '}
-              Give them this authenticator setup key so they can turn on two-step sign-in under Security:
-              <span className="mono" style={{ display: 'block', marginBlockStart: '0.5rem' }}>
-                {secret.key.replace(/(.{4})/g, '$1 ').trim()}
-              </span>
+              They need an authenticator app to sign in. Have them scan this code with it now, or send them the
+              key privately. It is shown only once.
+              <AuthenticatorSetup secret={secret.key} uri={secret.uri} />
             </>
           ) : null}
         </Notice>
@@ -35,11 +36,16 @@ function InviteForm({ onDone }: { onDone: () => Promise<void> }) {
         onSubmit={(e) => {
           e.preventDefault();
           void action.run(async () => {
-            const res = await api<{ email: string; totpSecretBase32: string | null; existingAccountLinked: boolean }>(
+            const res = await api<{
+              email: string;
+              totpSecretBase32: string | null;
+              otpAuthUri: string | null;
+              existingAccountLinked: boolean;
+            }>(
               'auth/staff/invite',
               { body: f },
             );
-            setSecret({ email: res.email, key: res.totpSecretBase32, linked: res.existingAccountLinked });
+            setSecret({ email: res.email, key: res.totpSecretBase32, uri: res.otpAuthUri, linked: res.existingAccountLinked });
             setF({ fullName: '', email: '', staffRole: f.staffRole, password: '' });
             await onDone();
           });

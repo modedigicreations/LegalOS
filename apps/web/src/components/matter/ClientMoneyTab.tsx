@@ -95,6 +95,8 @@ function RecordReceipt({ matterId, dossier, accounts, onDone }: { matterId: stri
   const [purpose, setPurpose] = useState('');
   const [evidence, setEvidence] = useState('');
   const [tell, setTell] = useState(true);
+  const [receivedAs, setReceivedAs] = useState('TRANSFER');
+  const [cashNote, setCashNote] = useState('');
   const currency = accounts.find((a) => a.id === accountId)?.currency ?? 'NGN';
   return (
     <form
@@ -111,9 +113,12 @@ function RecordReceipt({ matterId, dossier, accounts, onDone }: { matterId: stri
               purpose,
               evidenceDocumentVersionId: evidence || undefined,
               tellClient: tell,
+              receivedAs,
+              cashNote: receivedAs === 'CASH' && cashNote ? cashNote : undefined,
             },
           });
           setAmount('');
+          setCashNote('');
           setRef('');
           setPurpose('');
           await onDone();
@@ -133,6 +138,23 @@ function RecordReceipt({ matterId, dossier, accounts, onDone }: { matterId: stri
         <Field label="Received from">
           <input required minLength={2} maxLength={200} value={from} onChange={(e) => setFrom(e.target.value)} />
         </Field>
+        <Field label="Received as">
+          <select value={receivedAs} onChange={(e) => setReceivedAs(e.target.value)}>
+            <option value="TRANSFER">Bank transfer</option>
+            <option value="CASH">Cash</option>
+            <option value="CHEQUE">Cheque</option>
+            <option value="OTHER">Other</option>
+          </select>
+        </Field>
+        {receivedAs === 'CASH' ? (
+          <Field
+            label="Why it was accepted in cash"
+            hint="Needed when cash from this payer in the last 7 days is over ₦5m, or not in naira (MLPPA 2022 s.2)"
+            className="span-2"
+          >
+            <input minLength={10} maxLength={500} value={cashNote} onChange={(e) => setCashNote(e.target.value)} />
+          </Field>
+        ) : null}
         <Field label="Bank reference (optional)">
           <input maxLength={120} value={ref} onChange={(e) => setRef(e.target.value)} />
         </Field>

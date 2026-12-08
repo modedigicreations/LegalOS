@@ -56,6 +56,7 @@ import {
   type WorkspaceClaims,
 } from '../security/security.module.js';
 import { scheduleObligationReminders } from '../obligations/reminder-schedule.js';
+import { claimConflictCheckForMatter } from '../compliance/compliance.module.js';
 
 const AddTeamMemberSchema = z.object({
   userId: z.string().uuid(),
@@ -190,6 +191,7 @@ export class MattersService {
           ],
         );
         const matterId = matterRes.rows[0]!.id;
+        await claimConflictCheckForMatter(client, actor.tenantId, matterId, input.conflictCheckId);
 
         // Creator is always added to matter_team_members (critical when isRestricted = true)
         await client.query(

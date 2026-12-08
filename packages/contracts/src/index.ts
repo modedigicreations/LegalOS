@@ -95,6 +95,9 @@ export const PermissionSchema = z.enum([
   'client_money:record',
   'client_money:approve',
   'client_money:reconcile',
+  'conflict:search',
+  'cdd:record',
+  'compliance:manage',
 ]);
 export type Permission = z.infer<typeof PermissionSchema>;
 
@@ -129,6 +132,9 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'client_money:record',
     'client_money:approve',
     'client_money:reconcile',
+    'conflict:search',
+    'cdd:record',
+    'compliance:manage',
   ],
   LAWYER: [
     'matter:create',
@@ -152,6 +158,8 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'contract:approve',
     'client_money:read',
     'client_money:record',
+    'conflict:search',
+    'cdd:record',
   ],
   PARALEGAL: [
     'matter:read',
@@ -163,6 +171,8 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'fee:record',
     'client_money:read',
     'client_money:record',
+    'conflict:search',
+    'cdd:record',
   ],
   COMPLIANCE_OFFICER: [
     'matter:create',
@@ -178,6 +188,9 @@ export const STAFF_ROLE_PERMISSIONS: Record<StaffRole, readonly Permission[]> = 
     'audit:verify',
     'fee:record',
     'client_money:read',
+    'conflict:search',
+    'cdd:record',
+    'compliance:manage',
   ],
   FINANCE: [
     'matter:read',
@@ -466,6 +479,8 @@ export const CreateMatterSchema = z.object({
   currency: CurrencyCodeSchema.default('NGN'),
   description: z.string().max(2000).optional(),
   isRestricted: z.boolean().default(false),
+  /** A cleared conflict check; required when the firm turns that on. */
+  conflictCheckId: z.string().uuid().optional(),
   propertyDetails: z
     .object({
       propertyAddress: z.string().min(5).max(300),
@@ -896,3 +911,4 @@ export * from './evidence.js';
 export * from './property.js';
 export * from './cac.js';
 export * from './client-updates.js';
+export * from './compliance.js';

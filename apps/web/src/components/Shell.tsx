@@ -18,6 +18,7 @@ const NAV: Record<SessionMode, Array<{ href: string; label: string }>> = {
     { href: '/workspace/fee-notes', label: 'Fee notes' },
     { href: '/workspace/client-money', label: 'Client money' },
     { href: '/workspace/contracts', label: 'Contracts' },
+    { href: '/workspace/compliance', label: 'Compliance' },
     { href: '/workspace/team', label: 'Team' },
     { href: '/workspace/account', label: 'Security' },
   ],

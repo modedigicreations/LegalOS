@@ -17,6 +17,7 @@ import {
   Notice,
   Options,
   StatusBadge,
+  formatDate,
   formatMoney,
   toMinor,
   useAction,
@@ -44,6 +45,14 @@ function CreateMatter({ onCreated }: { onCreated: (id: string) => void }) {
   });
   const [restricted, setRestricted] = useState(false);
   const [seedPack, setSeedPack] = useState(true);
+  const can = useCan();
+  const compliance = useApiQuery<{ settings: { requireConflictCheck: boolean } }>('compliance/overview');
+  const checks = useApiQuery<{ checks: Array<{ id: string; description: string; usable: boolean; createdAt: string }> }>(
+    can('conflict:search') ? 'compliance/conflict-checks' : null,
+  );
+  const usable = (checks.data?.checks ?? []).filter((c) => c.usable);
+  const required = compliance.data?.settings.requireConflictCheck ?? false;
+  const [checkId, setCheckId] = useState('');
   const action = useAction();
   const module = f.module || (modules.includes('PROPERTY') ? 'PROPERTY' : modules[0]) || 'PROPERTY';
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF((s) => ({ ...s, [k]: e.target.value }));
@@ -61,6 +70,7 @@ function CreateMatter({ onCreated }: { onCreated: (id: string) => void }) {
             currency: f.currency || overview.data?.tenant.default_currency || 'NGN',
             description: f.description || undefined,
             isRestricted: restricted,
+            conflictCheckId: checkId || undefined,
           };
           if (module === 'PROPERTY') {
             body.propertyDetails = {
@@ -138,6 +148,25 @@ function CreateMatter({ onCreated }: { onCreated: (id: string) => void }) {
             onChange={setSeedPack}
           />
         </fieldset>
+      ) : null}
+      {required || usable.length ? (
+        <Field
+          label={required ? 'Conflict check' : 'Conflict check (optional)'}
+          hint={
+            usable.length
+              ? 'Cleared or waived checks from the last 90 days that have not been used'
+              : 'No cleared check is ready. Run one on the Compliance page first.'
+          }
+        >
+          <select required={required} value={checkId} onChange={(e) => setCheckId(e.target.value)} data-testid="matter-conflict-check">
+            <option value="">{required ? 'Choose a check' : 'None'}</option>
+            {usable.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.description} ({formatDate(c.createdAt)})
+              </option>
+            ))}
+          </select>
+        </Field>
       ) : null}
       <Check
         label="Restricted — only the team I add can see this matter"

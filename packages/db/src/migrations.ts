@@ -1009,6 +1009,10 @@ REVOKE DELETE ON cac_filings FROM legalos_app;
 REVOKE UPDATE, DELETE ON client_updates FROM legalos_app;
 REVOKE DELETE ON client_update_deliveries FROM legalos_app;
 REVOKE DELETE ON whatsapp_contacts FROM legalos_app;
+-- Compliance records are kept
+REVOKE DELETE ON conflict_checks FROM legalos_app;
+REVOKE UPDATE, DELETE ON conflict_check_hits FROM legalos_app;
+REVOKE DELETE ON cdd_records FROM legalos_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO legalos_app;
 `;
 }
@@ -2490,6 +2494,216 @@ BEGIN
   RETURN v_status;
 END;
 $$;
+`;
+
+/**
+ * Compliance: conflict checks, client due diligence, cash receipts.
+ */
+export const LEGALOS_COMPLIANCE_SQL = `
+CREATE TABLE IF NOT EXISTS compliance_settings (
+  tenant_id uuid PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  require_conflict_check boolean NOT NULL DEFAULT false,
+  cash_limit_individual_minor bigint NOT NULL DEFAULT 500000000 CHECK (cash_limit_individual_minor > 0),
+  cash_limit_company_minor bigint NOT NULL DEFAULT 1000000000 CHECK (cash_limit_company_minor > 0),
+  cdd_review_months_high integer NOT NULL DEFAULT 12 CHECK (cdd_review_months_high BETWEEN 1 AND 60),
+  cdd_review_months_standard integer NOT NULL DEFAULT 36 CHECK (cdd_review_months_standard BETWEEN 1 AND 120),
+  updated_by_user_id uuid REFERENCES users(id),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS conflict_checks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  matter_id uuid REFERENCES matters(id) ON DELETE SET NULL,
+  description text NOT NULL CHECK (char_length(description) BETWEEN 3 AND 300),
+  names jsonb NOT NULL,
+  hit_count integer NOT NULL DEFAULT 0,
+  adverse_count integer NOT NULL DEFAULT 0,
+  -- Hits in restricted matters as opaque hit ids with side/source/strength only: no matter, no name on file.
+  restricted_summary jsonb NOT NULL DEFAULT '[]'::jsonb,
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','CLEAR','WAIVED','DECLINED')),
+  decision_note text,
+  decided_by_user_id uuid REFERENCES users(id),
+  decided_at timestamptz,
+  used_for_matter_id uuid UNIQUE REFERENCES matters(id) ON DELETE SET NULL,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS conflict_checks_tenant_idx ON conflict_checks (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS conflict_checks_matter_idx ON conflict_checks (matter_id);
+
+CREATE TABLE IF NOT EXISTS conflict_check_hits (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  check_id uuid NOT NULL REFERENCES conflict_checks(id) ON DELETE CASCADE,
+  searched_name text NOT NULL,
+  side text NOT NULL,
+  source text NOT NULL,
+  strength text NOT NULL CHECK (strength IN ('EXACT','STRONG','POSSIBLE')),
+  adverse boolean NOT NULL,
+  matched_name text NOT NULL,
+  matter_id uuid REFERENCES matters(id) ON DELETE SET NULL,
+  matter_reference text,
+  matter_title text,
+  matter_restricted boolean NOT NULL DEFAULT false
+);
+CREATE INDEX IF NOT EXISTS conflict_check_hits_check_idx ON conflict_check_hits (check_id);
+
+-- A decided check is a record: it can only be linked once to the matter it cleared.
+CREATE OR REPLACE FUNCTION conflict_checks_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF (NEW.tenant_id, NEW.description, NEW.names, NEW.hit_count, NEW.adverse_count, NEW.restricted_summary, NEW.created_by_user_id, NEW.created_at)
+     IS DISTINCT FROM (OLD.tenant_id, OLD.description, OLD.names, OLD.hit_count, OLD.adverse_count, OLD.restricted_summary, OLD.created_by_user_id, OLD.created_at) THEN
+    RAISE EXCEPTION 'CONFLICT_CHECK_FIXED: what was searched and found cannot change' USING ERRCODE = 'check_violation';
+  END IF;
+  IF OLD.status <> 'PENDING' AND (NEW.status, NEW.decision_note, NEW.decided_by_user_id, NEW.decided_at)
+     IS DISTINCT FROM (OLD.status, OLD.decision_note, OLD.decided_by_user_id, OLD.decided_at) THEN
+    RAISE EXCEPTION 'CONFLICT_CHECK_DECIDED: the decision is final; run a new check' USING ERRCODE = 'check_violation';
+  END IF;
+  IF OLD.used_for_matter_id IS NOT NULL AND NEW.used_for_matter_id IS DISTINCT FROM OLD.used_for_matter_id THEN
+    RAISE EXCEPTION 'CONFLICT_CHECK_USED: already used to open a matter' USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.used_for_matter_id IS NOT NULL AND NEW.status NOT IN ('CLEAR','WAIVED') THEN
+    RAISE EXCEPTION 'CONFLICT_CHECK_NOT_CLEARED' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$fn$;
+DROP TRIGGER IF EXISTS conflict_checks_guard_trg ON conflict_checks;
+CREATE TRIGGER conflict_checks_guard_trg BEFORE UPDATE ON conflict_checks FOR EACH ROW EXECUTE FUNCTION conflict_checks_guard();
+
+-- Every name the firm holds, across every matter, for the conflict search.
+-- A conflict search must see restricted matters too; the API stores those hits
+-- and shows their details only to people who can open the matter.
+CREATE OR REPLACE FUNCTION legalos_conflict_candidates()
+RETURNS TABLE (source text, matter_id uuid, matter_reference text, matter_title text, matter_restricted boolean, name text)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_tenant uuid := app_tenant_id();
+BEGIN
+  IF app_mode() <> 'WORKSPACE' OR v_tenant IS NULL OR app_user_id() IS NULL THEN
+    RAISE EXCEPTION 'CONFLICT_SEARCH_WORKSPACE_ONLY' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN QUERY
+  WITH m AS (SELECT id, reference_code, title, is_restricted FROM matters WHERE tenant_id = v_tenant),
+  names AS (
+    SELECT CASE mp.party_role WHEN 'CLIENT' THEN 'PARTY_CLIENT' WHEN 'COUNTERPARTY' THEN 'PARTY_COUNTERPARTY' ELSE 'PARTY_OTHER' END AS src,
+           mp.matter_id AS mid, u.full_name AS nm
+      FROM matter_parties mp JOIN users u ON u.id = mp.user_id WHERE mp.tenant_id = v_tenant
+    UNION ALL
+    SELECT CASE mp.party_role WHEN 'CLIENT' THEN 'PARTY_CLIENT' WHEN 'COUNTERPARTY' THEN 'PARTY_COUNTERPARTY' ELSE 'PARTY_OTHER' END,
+           mp.matter_id, mp.organization_name
+      FROM matter_parties mp WHERE mp.tenant_id = v_tenant AND mp.organization_name IS NOT NULL
+    UNION ALL
+    SELECT 'COURT_OTHER_SIDE', c.matter_id, c.other_side FROM court_cases c WHERE c.tenant_id = v_tenant AND c.other_side IS NOT NULL
+    UNION ALL
+    SELECT 'CONTRACT_COUNTERPARTY', k.matter_id, k.counterparty_name FROM contracts k WHERE k.tenant_id = v_tenant
+    UNION ALL
+    SELECT 'CAC_ENTITY', e.matter_id, e.name FROM cac_entities e WHERE e.tenant_id = v_tenant
+    UNION ALL
+    SELECT 'CAC_PERSON', p.matter_id, p.full_name FROM cac_people p WHERE p.tenant_id = v_tenant
+    UNION ALL
+    SELECT 'FEE_NOTE_BILLED', f.matter_id, f.bill_to_name FROM fee_notes f WHERE f.tenant_id = v_tenant
+    UNION ALL
+    SELECT 'CLIENT_MONEY', x.matter_id, x.counterparty FROM client_money_entries x WHERE x.tenant_id = v_tenant AND x.status = 'POSTED'
+  )
+  SELECT DISTINCT n.src, n.mid, m.reference_code, m.title, m.is_restricted, n.nm
+    FROM names n JOIN m ON m.id = n.mid
+   WHERE n.nm IS NOT NULL AND char_length(n.nm) > 1
+  UNION ALL
+  SELECT DISTINCT 'DECLINED_ENQUIRY', NULL::uuid, NULL::text, cc.description, false, nm.value->>'name'
+    FROM conflict_checks cc, jsonb_array_elements(cc.names) nm
+   WHERE cc.tenant_id = v_tenant AND cc.status = 'DECLINED';
+END;
+$$;
+
+CREATE TABLE IF NOT EXISTS cdd_records (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  client_user_id uuid NOT NULL REFERENCES users(id),
+  matter_id uuid NOT NULL REFERENCES matters(id),
+  client_type text NOT NULL CHECK (client_type IN ('INDIVIDUAL','COMPANY')),
+  id_type text NOT NULL,
+  id_last4 text NOT NULL CHECK (id_last4 ~ '^[A-Za-z0-9]{2,4}$'),
+  id_document_version_id uuid REFERENCES document_versions(id),
+  verified_on date NOT NULL,
+  risk text NOT NULL CHECK (risk IN ('LOW','MEDIUM','HIGH')),
+  pep boolean NOT NULL DEFAULT false,
+  pep_note text,
+  source_of_funds text,
+  beneficial_owners jsonb NOT NULL DEFAULT '[]'::jsonb,
+  notes text,
+  review_due date NOT NULL,
+  needs_approval boolean NOT NULL,
+  approved_by_user_id uuid REFERENCES users(id),
+  approved_at timestamptz,
+  recorded_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (NOT pep OR risk = 'HIGH'),
+  CHECK (approved_by_user_id IS NULL OR approved_by_user_id <> recorded_by_user_id)
+);
+CREATE INDEX IF NOT EXISTS cdd_records_client_idx ON cdd_records (tenant_id, client_user_id, created_at DESC);
+
+-- A due diligence record is kept as recorded; a high-risk one is approved once, by someone else.
+CREATE OR REPLACE FUNCTION cdd_records_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF OLD.approved_by_user_id IS NOT NULL
+     OR NOT OLD.needs_approval
+     OR (to_jsonb(NEW) - 'approved_by_user_id' - 'approved_at') IS DISTINCT FROM (to_jsonb(OLD) - 'approved_by_user_id' - 'approved_at')
+     OR NEW.approved_by_user_id IS NULL THEN
+    RAISE EXCEPTION 'CDD_RECORD_FIXED: record a new review instead' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$fn$;
+DROP TRIGGER IF EXISTS cdd_records_guard_trg ON cdd_records;
+CREATE TRIGGER cdd_records_guard_trg BEFORE UPDATE ON cdd_records FOR EACH ROW EXECUTE FUNCTION cdd_records_guard();
+
+ALTER TABLE client_money_entries ADD COLUMN IF NOT EXISTS received_as text NOT NULL DEFAULT 'TRANSFER';
+ALTER TABLE client_money_entries ADD COLUMN IF NOT EXISTS cash_note text;
+DO $$ BEGIN
+  ALTER TABLE client_money_entries ADD CONSTRAINT client_money_entries_received_as_chk
+    CHECK (received_as IN ('TRANSFER','CASH','CHEQUE','OTHER'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+ALTER TABLE compliance_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE compliance_settings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS compliance_settings_workspace ON compliance_settings;
+CREATE POLICY compliance_settings_workspace ON compliance_settings
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id())
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+ALTER TABLE conflict_checks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE conflict_checks FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS conflict_checks_workspace ON conflict_checks;
+CREATE POLICY conflict_checks_workspace ON conflict_checks
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id()
+                 AND (matter_id IS NULL OR can_workspace_access_matter(tenant_id, matter_id)))
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id()
+              AND (matter_id IS NULL OR can_workspace_access_matter(tenant_id, matter_id)));
+
+ALTER TABLE conflict_check_hits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE conflict_check_hits FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS conflict_check_hits_read ON conflict_check_hits;
+CREATE POLICY conflict_check_hits_read ON conflict_check_hits
+  FOR SELECT USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id()
+                    AND (matter_id IS NULL OR can_workspace_access_matter(tenant_id, matter_id)));
+DROP POLICY IF EXISTS conflict_check_hits_insert ON conflict_check_hits;
+CREATE POLICY conflict_check_hits_insert ON conflict_check_hits
+  FOR INSERT WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id());
+
+ALTER TABLE cdd_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cdd_records FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS cdd_records_workspace ON cdd_records;
+CREATE POLICY cdd_records_workspace ON cdd_records
+  FOR ALL USING (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id() AND can_workspace_access_matter(tenant_id, matter_id))
+  WITH CHECK (app_mode() = 'WORKSPACE' AND tenant_id = app_tenant_id() AND can_workspace_access_matter(tenant_id, matter_id));
 `;
 
 export const LEGALOS_EVIDENCE_SQL = `

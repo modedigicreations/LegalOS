@@ -16,6 +16,7 @@ import { EvidenceTab } from '@/components/matter/EvidenceTab';
 import { CompletionTab } from '@/components/matter/CompletionTab';
 import { CacTab } from '@/components/matter/CacTab';
 import { UpdatesTab } from '@/components/matter/UpdatesTab';
+import { ComplianceTab } from '@/components/matter/ComplianceTab';
 import { ClientMoneyTab } from '@/components/matter/ClientMoneyTab';
 import { FeesTab } from '@/components/matter/FeesTab';
 import { MatterContractsTab } from '@/components/matter/MatterContractsTab';
@@ -37,6 +38,7 @@ const TABS = [
   { id: 'contracts', label: 'Contracts', contractsOnly: true },
   { id: 'cac', label: 'Company secretarial', corporateOnly: true },
   { id: 'updates', label: 'Client updates' },
+  { id: 'compliance', label: 'Compliance' },
   { id: 'people', label: 'People' },
   { id: 'intake', label: 'Client uploads' },
   { id: 'activity', label: 'Activity' },
@@ -124,6 +126,7 @@ function MatterInner() {
       {tab === 'contracts' ? <MatterContractsTab {...props} /> : null}
       {tab === 'cac' ? <CacTab {...props} /> : null}
       {tab === 'updates' ? <UpdatesTab {...props} /> : null}
+      {tab === 'compliance' ? <ComplianceTab {...props} /> : null}
       {tab === 'people' ? <PeopleTab {...props} /> : null}
       {tab === 'intake' ? <IntakeTab {...props} /> : null}
       {tab === 'activity' ? <ActivityTab {...props} /> : null}

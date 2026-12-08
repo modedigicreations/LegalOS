@@ -180,6 +180,8 @@ Permissions: `fee:read` to see fee notes; `fee:manage` to issue them, record pay
 
 Open a matter and choose **Evidence & bundles**. You need `vault:upload` to make changes. Anyone with `vault:read` can view and download.
 
+**Evidence & bundles** in the sidebar lists every certificate and bundle across the firm. It shows drafts, final certificates still waiting for a signed copy, and bundles in progress or finished. Each row links to its matter. Restricted matters you cannot open, and matters you are walled off from, are left out.
+
 - **s.84 certificate:** pick the computer-generated documents from the Matter Vault. Enter who signs, what the computer was used for, the period, the devices, how the documents were produced, and whether the computer worked properly. LegalOS drafts the certificate to cover s.84(2)(a) to (d) and s.84(4) of the Evidence Act 2011. It lists each document by its SHA-256 fingerprint.
   - **Finalise and lock** dates the certificate and fixes the wording. The database refuses later edits.
   - Print it, have it signed, upload the signed scan, and attach it with **Attach signed copy**.

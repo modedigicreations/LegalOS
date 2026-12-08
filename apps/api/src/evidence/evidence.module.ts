@@ -225,6 +225,88 @@ export class EvidenceService {
   // Overview
   // -------------------------------------------------------------------------
 
+  /**
+   * Firm-wide list of certificates and bundles. Row-level security limits it
+   * to matters this person may open, so walled and restricted matters drop out.
+   */
+  async firmOverview(actor: WorkspaceClaims) {
+    return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
+      const certs = await client.query<{
+        id: string;
+        matter_id: string;
+        reference_code: string;
+        matter_title: string;
+        status: CertRow['status'];
+        signatory: string | null;
+        documents: number;
+        dated: string | null;
+        signed: boolean;
+        finalized_at: Date | null;
+        created_at: Date;
+      }>(
+        `SELECT c.id, c.matter_id, m.reference_code, m.title AS matter_title, c.status,
+                c.inputs->>'signatoryName' AS signatory,
+                coalesce(array_length(c.document_version_ids, 1), 0) AS documents,
+                to_char(c.dated, 'YYYY-MM-DD') AS dated,
+                c.signed_copy_version_id IS NOT NULL AS signed,
+                c.finalized_at, c.created_at
+           FROM evidence_certificates c JOIN matters m ON m.id = c.matter_id
+          ORDER BY c.created_at DESC
+          LIMIT 500`,
+      );
+      const bundles = await client.query<{
+        id: string;
+        matter_id: string;
+        reference_code: string;
+        matter_title: string;
+        title: string;
+        court_name: string | null;
+        suit_number: string | null;
+        status: BundleRow['status'];
+        total_pages: number | null;
+        items: number;
+        finalized_at: Date | null;
+        created_at: Date;
+      }>(
+        `SELECT b.id, b.matter_id, m.reference_code, m.title AS matter_title, b.title, b.court_name, b.suit_number,
+                b.status, b.total_pages, b.finalized_at, b.created_at,
+                (SELECT count(*)::int FROM court_bundle_items i WHERE i.bundle_id = b.id) AS items
+           FROM court_bundles b JOIN matters m ON m.id = b.matter_id
+          ORDER BY b.created_at DESC
+          LIMIT 500`,
+      );
+      return {
+        certificates: certs.rows.map((c) => ({
+          id: c.id,
+          matterId: c.matter_id,
+          matterReference: c.reference_code,
+          matterTitle: c.matter_title,
+          status: c.status,
+          signatoryName: c.signatory,
+          documentCount: c.documents,
+          dated: c.dated,
+          signedCopyStored: c.signed,
+          finalizedAt: c.finalized_at,
+          createdAt: c.created_at,
+        })),
+        bundles: bundles.rows.map((b) => ({
+          id: b.id,
+          matterId: b.matter_id,
+          matterReference: b.reference_code,
+          matterTitle: b.matter_title,
+          title: b.title,
+          courtName: b.court_name,
+          suitNumber: b.suit_number,
+          status: b.status,
+          totalPages: b.total_pages,
+          items: b.items,
+          finalizedAt: b.finalized_at,
+          createdAt: b.created_at,
+        })),
+      };
+    });
+  }
+
   async overview(actor: WorkspaceClaims, matterId: string) {
     return withWorkspaceContext(this.db.pool, this.ctx(actor), async (client) => {
       await this.matter(client, matterId);
@@ -924,8 +1006,19 @@ export class EvidenceController {
   }
 }
 
+@Controller('api/v1/evidence')
+export class EvidenceOverviewController {
+  constructor(private readonly evidence: EvidenceService) {}
+
+  @Get('overview')
+  @RequirePermissions('vault:read')
+  overview(@CurrentWorkspaceUser() u: WorkspaceClaims) {
+    return this.evidence.firmOverview(u);
+  }
+}
+
 @Module({
-  controllers: [EvidenceController],
+  controllers: [EvidenceOverviewController, EvidenceController],
   providers: [EvidenceService],
 })
 export class EvidenceModule {}

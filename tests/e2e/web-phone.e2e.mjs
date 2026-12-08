@@ -571,6 +571,24 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     check('finished bundle cannot be edited', (await page.getByRole('button', { name: 'Remove' }).count()) === 0);
     await shot('11l-bundle-final');
     await noOverflow('bundle final');
+
+    // Firm-wide page reached from the sidebar.
+    await page.goto(`${WEB}/workspace`);
+    await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Evidence & bundles', exact: true }).click();
+    await page.getByRole('heading', { level: 1, name: 'Evidence & bundles' }).waitFor();
+    await page.locator('[data-testid="evidence-certificates"] li').first().waitFor();
+    const certRows = await page.locator('[data-testid="evidence-certificates"]').innerText();
+    check('evidence page lists the certificate', /Signed by Ngozi Okafor/.test(certRows) && /Needs signed copy/.test(certRows), certRows.slice(0, 200));
+    const bundleRows = await page.locator('[data-testid="evidence-bundles"]').innerText();
+    check('evidence page lists the finished bundle', /Claimant's bundle of documents/.test(bundleRows) && /Finished/.test(bundleRows), bundleRows.slice(0, 200));
+    await page.getByLabel('Show', { exact: true }).selectOption('DRAFT');
+    check('evidence filter hides final certificates', (await page.locator('[data-testid="evidence-certificates"] li').count()) === 0);
+    await shot('11l2-evidence-firm');
+    await noOverflow('evidence firm page');
+    await page.getByLabel('Show', { exact: true }).selectOption('ALL');
+    await page.locator('[data-testid="evidence-bundles"] a', { hasText: "Claimant's bundle of documents" }).first().click();
+    await page.getByRole('heading', { name: 's.84 certificates' }).waitFor();
+    check('evidence page links to the matter tab', /tab=evidence/.test(page.url()), page.url());
   }
 
   // ---------- property completion tracker ----------

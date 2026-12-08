@@ -189,13 +189,22 @@ try {
   await shot('02-register');
   await noOverflow('register');
   await page.getByRole('button', { name: 'Create workspace' }).click();
+  const qr = page.locator('[data-testid="totp-qr"] svg');
+  await qr.waitFor();
+  const qrBox = await qr.boundingBox();
+  check('registration shows a scannable QR code', !!qrBox && qrBox.width >= 150 && qrBox.width <= 260, JSON.stringify(qrBox));
+  await shot('03-mfa-setup');
+  await noOverflow('mfa setup');
+  await page.locator('summary', { hasText: "Can't scan?" }).click();
   const keyEl = page.getByLabel('Authenticator setup key');
   await keyEl.waitFor();
   const secret = (await keyEl.innerText()).replace(/\s+/g, '');
-  check('registration shows TOTP setup key', /^[A-Z2-7]{16,}$/.test(secret));
-  await shot('03-mfa-setup');
-  await noOverflow('mfa setup');
-  await page.getByRole('button', { name: /saved it/ }).click();
+  check('registration also shows the TOTP key as a fallback', /^[A-Z2-7]{16,}$/.test(secret));
+  check(
+    'phone link carries the same key',
+    (await page.getByRole('link', { name: 'open the key in your authenticator app' }).getAttribute('href'))?.includes(`secret=${secret}`),
+  );
+  await page.getByRole('button', { name: /added it/ }).click();
   await page.waitForURL('**/workspace');
   await page.getByRole('heading', { name: /Good day, Ngozi/ }).waitFor();
   await shot('04-dashboard-empty');
@@ -587,7 +596,7 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     await noOverflow('evidence firm page');
     await page.getByLabel('Show', { exact: true }).selectOption('ALL');
     await page.locator('[data-testid="evidence-bundles"] a', { hasText: "Claimant's bundle of documents" }).first().click();
-    await page.getByRole('heading', { name: 's.84 certificates' }).waitFor();
+    await page.waitForURL(/\/workspace\/matters\/[^/]+\?tab=evidence/);
     check('evidence page links to the matter tab', /tab=evidence/.test(page.url()), page.url());
   }
 
@@ -1043,7 +1052,10 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   await page.getByLabel('Password', { exact: true }).fill(PLATFORM_PASSWORD);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await page.getByRole('heading', { name: 'Set up two-step sign-in' }).waitFor();
-  await page.getByRole('button', { name: 'Show setup key' }).click();
+  await page.getByRole('button', { name: 'Show QR code' }).click();
+  await page.locator('[data-testid="totp-qr"] svg').waitFor();
+  check('platform set-up shows a QR code', true);
+  await page.locator('summary', { hasText: "Can't scan?" }).click();
   const platformKey = page.getByLabel('Authenticator setup key');
   await platformKey.waitFor();
   const platformSecret = (await platformKey.innerText()).replace(/\s+/g, '');

@@ -6,6 +6,7 @@ import { useCan } from '@/lib/client/hooks';
 import type { Row } from '@/lib/client/types';
 import { ActionStatus, Empty, Field, Notice, formatDate, humanize, useAction } from '@/components/ui';
 import { PasswordForm } from '@/components/PasswordForm';
+import { AuthenticatorSetup } from '@/components/AuthenticatorSetup';
 
 function PhoneForm() {
   const { api } = useSession();
@@ -38,7 +39,9 @@ function PhoneForm() {
 function EnableMfa() {
   const { api } = useSession();
   const [code, setCode] = useState('');
+  const [setup, setSetup] = useState<{ totpSecretBase32: string; otpAuthUri: string } | null>(null);
   const action = useAction();
+  const show = useAction();
   return (
     <form
       onSubmit={(e) => {
@@ -49,13 +52,37 @@ function EnableMfa() {
         });
       }}
     >
-      <p>
-        Add the setup key your administrator gave you to an authenticator app, then enter the 6-digit code it
-        shows.
-      </p>
+      <ActionStatus error={show.error} message={null} />
+      {setup ? (
+        <AuthenticatorSetup secret={setup.totpSecretBase32} uri={setup.otpAuthUri} />
+      ) : (
+        <>
+          <p>Scan a QR code with an authenticator app on your phone, then enter the 6-digit code it shows.</p>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={show.busy}
+            onClick={() =>
+              void show.run(async () => {
+                setSetup(await api<{ totpSecretBase32: string; otpAuthUri: string }>('auth/mfa/setup', { method: 'GET' }));
+              })
+            }
+          >
+            Show QR code
+          </button>
+        </>
+      )}
       <ActionStatus error={action.error} message={action.message} />
       <Field label="Authenticator code">
-        <input inputMode="numeric" pattern="\d{6}" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
+        <input
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          pattern="\d{6}"
+          maxLength={6}
+          required
+          value={code}
+          onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+        />
       </Field>
       <button className="btn" disabled={action.busy}>
         Turn on

@@ -1457,3 +1457,30 @@ dialog.dialog::backdrop {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
+
+/* Authenticator setup: QR code first, key as a fallback. */
+.totp-setup {
+  display: grid;
+  gap: 0.75rem;
+}
+.totp-steps {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+}
+.totp-qr {
+  inline-size: min(14rem, 100%);
+  aspect-ratio: 1;
+  background: #fff;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.5rem;
+  padding: 0.25rem;
+}
+.totp-qr svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+.totp-manual summary {
+  cursor: pointer;
+  font-weight: 600;
+}

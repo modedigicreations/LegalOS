@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { AuthenticatorSetup } from '@/components/AuthenticatorSetup';
 import { BackHome } from '@/components/landing/SiteChrome';
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
@@ -36,24 +37,15 @@ export default function RegisterPage() {
       <main id="main" className="auth-wrap">
         <h1 id="main-heading">Workspace created</h1>
         <Notice tone="warn">
-          Two-step sign-in is on for your account. Add this key to an authenticator app (Google
-          Authenticator, Microsoft Authenticator, 1Password…) now. It is shown only once and you
-          will need a code from it every time you sign in.
+          Two-step sign-in is on for your account. Set up your authenticator app now. This code is shown only
+          once and you will need a code from the app every time you sign in.
         </Notice>
         <div className="card">
-          <h2>Setup key</h2>
-          <p className="mono" aria-label="Authenticator setup key">
-            {mfa.totpSecretBase32.replace(/(.{4})/g, '$1 ').trim()}
-          </p>
-          <h3>Setup link</h3>
-          <p className="mono">{mfa.otpAuthUri}</p>
-          <p className="hint">On a phone with an authenticator app installed, the link opens it directly.</p>
+          <h2>Scan with your authenticator app</h2>
+          <AuthenticatorSetup secret={mfa.totpSecretBase32} uri={mfa.otpAuthUri} />
           <div className="row-actions">
-            <a className="btn btn-secondary" href={mfa.otpAuthUri}>
-              Open in authenticator
-            </a>
             <button type="button" className="btn" onClick={() => router.replace('/workspace')}>
-              I&apos;ve saved it — continue
+              I&apos;ve added it — continue
             </button>
           </div>
         </div>

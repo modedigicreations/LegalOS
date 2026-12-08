@@ -882,6 +882,24 @@ export class AuthService {
     };
   }
 
+  /**
+   * The signed-in person's own authenticator key and setup link, so they can
+   * scan a QR code. Only while two-step sign-in is still off: once it is on,
+   * the key is never shown again.
+   */
+  async mfaSetup(actor: WorkspaceClaims) {
+    this.rateLimiter.assertWithinLimit({ key: `mfa-setup:${actor.sub}`, maxRequests: 10, windowMs: 60_000 });
+    const r = await this.db.pool.query<{ email: string; totp_secret_encrypted: string | null; totp_enabled: boolean }>(
+      'SELECT email, totp_secret_encrypted, totp_enabled FROM users WHERE id = $1',
+      [actor.sub],
+    );
+    const u = r.rows[0];
+    if (!u?.totp_secret_encrypted) throw new BadRequestException('No TOTP secret provisioned.');
+    if (u.totp_enabled) throw new ConflictException('Two-step sign-in is already on.');
+    const secret = this.crypto.decryptUserTotpSecret(actor.sub, u.totp_secret_encrypted);
+    return { totpSecretBase32: secret, otpAuthUri: buildOtpAuthUri({ secretBase32: secret, accountEmail: u.email }) };
+  }
+
   async enableMfa(actor: WorkspaceClaims, rawBody: unknown) {
     const parsed = EnableMfaSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -970,6 +988,7 @@ export class AuthService {
           staffRole: input.staffRole,
           existingAccountLinked,
           totpSecretBase32: provisionedTotpSecret,
+          otpAuthUri: provisionedTotpSecret ? buildOtpAuthUri({ secretBase32: provisionedTotpSecret, accountEmail: email }) : null,
         };
       },
     );
@@ -1175,6 +1194,11 @@ export class AuthController {
   @Post('mfa/step-up')
   stepUp(@CurrentWorkspaceUser() user: WorkspaceClaims, @Body() body: unknown) {
     return this.auth.issueStepUpToken(user, body);
+  }
+
+  @Get('mfa/setup')
+  mfaSetup(@CurrentWorkspaceUser() user: WorkspaceClaims) {
+    return this.auth.mfaSetup(user);
   }
 
   @Post('mfa/enable')

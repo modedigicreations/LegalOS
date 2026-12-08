@@ -359,4 +359,32 @@ describe('LegalOS account recovery and announcements', () => {
       await appPool.end();
     }
   });
+
+  it('gives staff without two-step sign-in their own QR link, and never once it is on', async () => {
+    const inv = await post(
+      '/api/v1/auth/staff/invite',
+      { fullName: 'Tunde Bakare', email: 'tunde@ibekwe.ng', staffRole: 'LAWYER', password: 'InvitedLawyerPass!2026' },
+      bearer(firm.accessToken),
+    );
+    assert.equal(inv.status, 201, JSON.stringify(inv.body));
+    assert.ok(inv.body.otpAuthUri.includes(`secret=${inv.body.totpSecretBase32}`), 'invite returns a QR link');
+    // Invited staff start with two-step sign-in on. Simulate an account that has it off.
+    await adminPool.query(`UPDATE users SET totp_enabled = false WHERE email = 'tunde@ibekwe.ng'`);
+    const login = await post('/api/v1/auth/login-workspace', { email: 'tunde@ibekwe.ng', password: 'InvitedLawyerPass!2026' });
+    assert.equal(login.status, 201, JSON.stringify(login.body));
+    const staff = bearer(login.body.accessToken);
+
+    const setup = await get('/api/v1/auth/mfa/setup', staff);
+    assert.equal(setup.status, 200, JSON.stringify(setup.body));
+    assert.equal(setup.body.totpSecretBase32, inv.body.totpSecretBase32, 'their own key');
+    assert.match(setup.body.otpAuthUri, /^otpauth:\/\/totp\/LegalOS:tunde%40ibekwe\.ng\?secret=[A-Z2-7]+&issuer=LegalOS/);
+    assert.ok(setup.body.otpAuthUri.includes(`secret=${inv.body.totpSecretBase32}`));
+
+    const on = await post('/api/v1/auth/mfa/enable', { totpCode: generateTotpCode(setup.body.totpSecretBase32) }, staff);
+    assert.ok(on.status < 300, JSON.stringify(on.body));
+    assert.equal((await get('/api/v1/auth/mfa/setup', staff)).status, 409, 'not shown once on');
+    assert.equal((await get('/api/v1/auth/mfa/setup', bearer(firm.accessToken))).status, 409, 'partner already has it on');
+    assert.ok((await get('/api/v1/auth/mfa/setup', clientAuth)).status >= 401, 'clients cannot ask');
+    assert.ok((await get('/api/v1/auth/mfa/setup')).status >= 401, 'needs sign-in');
+  });
 });

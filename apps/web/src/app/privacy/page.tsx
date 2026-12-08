@@ -14,6 +14,9 @@ const TOC: Array<[string, string]> = [
   ['collect', 'What we collect'],
   ['use', 'How we use it and why'],
   ['ai', 'AI-assisted features'],
+  ['compliance', 'Conflict checks and client due diligence'],
+  ['messages', 'WhatsApp, SMS and email'],
+  ['payments', 'Payments'],
   ['share', 'Who we share it with'],
   ['transfers', 'Where data is stored'],
   ['security', 'How we protect it'],
@@ -29,7 +32,7 @@ export default function PrivacyPage() {
   return (
     <DocumentPage
       title="Privacy policy"
-      updated="5 December 2026"
+      updated="8 December 2026"
       toc={TOC}
       intro={
         <p>
@@ -80,17 +83,29 @@ export default function PrivacyPage() {
             limiting, and an audit trail of sensitive actions.
           </li>
           <li>
-            <strong>Matter data a workspace adds:</strong> documents and their text, names and contact details of clients
-            and other parties, property, contract and company details, deadlines, payments and fee records. This can
-            include identity documents and other sensitive information where a matter needs it.
+            <strong>Matter data a workspace adds:</strong> documents and their text; names and contact details of clients
+            and other parties; court cases, hearings and the other side; property, contract and company details,
+            including registers of directors and shareholders; deadlines; time and fee records, fee notes and payments;
+            and client account records (who paid or was paid, amounts, dates, and the name and last four digits of the
+            bank account). This can include identity documents and other sensitive information where a matter needs it.
+          </li>
+          <li>
+            <strong>Compliance records a workspace keeps:</strong> the names it searches in conflict checks and the
+            matches found; and client due diligence: the type of identity document seen and only its last four
+            characters, the date it was checked, a risk rating, whether the client is a politically exposed person, source
+            of funds, and who owns or controls a company.
+          </li>
+          <li>
+            <strong>WhatsApp details:</strong> the mobile number a client or party gives for updates, how and when they
+            agreed, and whether they have turned updates off.
           </li>
           <li>
             <strong>Portal uploads:</strong> files a client sends to their lawyer through the portal. These are held in
             quarantine until the firm accepts or rejects them.
           </li>
           <li>
-            <strong>Messages we send:</strong> records of deadline reminders (to whom, by which channel, when, and whether
-            delivery succeeded).
+            <strong>Messages we send:</strong> records of deadline reminders, client updates, password-reset emails and
+            service announcements (to whom, by which channel, when, and whether delivery succeeded).
           </li>
         </ul>
         <p>We do not buy personal data, and we do not use advertising or third-party tracking on LegalOS.</p>
@@ -115,11 +130,23 @@ export default function PrivacyPage() {
               <td>Performance of a contract; the workspace’s instructions</td>
             </tr>
             <tr>
+              <td>Sending client updates to the portal and, for people who agreed, by WhatsApp</td>
+              <td>The workspace’s instructions, relying on the consent it records</td>
+            </tr>
+            <tr>
+              <td>Conflict checks, client due diligence and cash-limit flags kept by a workspace</td>
+              <td>The workspace’s instructions; the workspace relies on its own legal obligations and legitimate interests</td>
+            </tr>
+            <tr>
+              <td>Taking card payments for a fee note, where the workspace has connected its own Paystack account</td>
+              <td>The workspace’s instructions; performance of the contract between the firm and its client</td>
+            </tr>
+            <tr>
               <td>Keeping accounts secure: two-step sign-in, rate limiting, detecting misuse, the audit ledger</td>
               <td>Legitimate interests in a secure service; legal obligation to secure personal data</td>
             </tr>
             <tr>
-              <td>Service messages about your account, security or changes to these terms</td>
+              <td>Service messages about your account, security, password resets or changes to these terms</td>
               <td>Performance of a contract; legitimate interests</td>
             </tr>
             <tr>
@@ -141,8 +168,52 @@ export default function PrivacyPage() {
         </p>
       </section>
 
+      <section id="compliance" aria-labelledby="compliance-h">
+        <h2 id="compliance-h">6. Conflict checks and client due diligence</h2>
+        <p>
+          A workspace can search every name it holds in LegalOS to check for conflicts of interest before taking on work,
+          and record due diligence on its clients. LegalOS suggests possible name matches automatically, but a person in
+          the workspace always decides whether there is a conflict, and a second person approves a high-risk client. We
+          store only the last four characters of an identity number; the copy of the document, if the firm keeps one,
+          sits in its document vault.
+        </p>
+        <p>
+          Matches inside restricted matters are counted for the person searching but the matter and the name are shown
+          only to people who can open that matter. Due diligence records follow the same access rules as the matter
+          they were recorded on. Records are kept as written: a new review is added rather than an old one changed.
+        </p>
+      </section>
+
+      <section id="messages" aria-labelledby="messages-h">
+        <h2 id="messages-h">7. WhatsApp, SMS and email</h2>
+        <p>
+          A workspace sends WhatsApp updates only to people it records as having agreed, and notes how they agreed. If you
+          receive them, you can turn them off in your client portal or ask the firm; once you turn them off in the portal,
+          only you can turn them back on. Every update also stays in your portal. WhatsApp messages are sent through
+          Termii and delivered over WhatsApp, which Meta operates under its own terms.
+        </p>
+        <p>
+          Updates contain plain facts the firm chooses to send, such as a court date or that a payment was received, with a
+          link to the portal. LegalOS messages will never ask you to pay into a new bank account.
+        </p>
+      </section>
+
+      <section id="payments" aria-labelledby="payments-h">
+        <h2 id="payments-h">8. Payments</h2>
+        <p>
+          LegalOS does not hold or move money. Client account and fee records are the firm’s own records of what happened
+          in its bank accounts. When a client pays a fee note by bank transfer they can tell the firm in the portal; the
+          firm confirms it against its statement.
+        </p>
+        <p>
+          If a firm offers card payment, the payment is made on Paystack’s page into the firm’s own Paystack account. Card
+          details go to Paystack, never to LegalOS. We receive the payment reference, amount, currency and status so the
+          fee note can be updated. Paystack handles payment data under its own privacy policy.
+        </p>
+      </section>
+
       <section id="share" aria-labelledby="share-h">
-        <h2 id="share-h">6. Who we share it with</h2>
+        <h2 id="share-h">9. Who we share it with</h2>
         <p>We share personal data only as needed to run LegalOS:</p>
         <ul>
           <li>
@@ -150,10 +221,14 @@ export default function PrivacyPage() {
             walls. Clients and other parties see only what the workspace chooses to share with them in the portal.
           </li>
           <li>
-            <strong>Service providers (sub-processors):</strong> cloud hosting and database infrastructure; Termii, a
-            Nigerian messaging provider, for SMS and WhatsApp reminders where a workspace turns them on; and our email
-            delivery provider for email reminders. They act on our instructions under written terms that require them to
-            protect the data.
+            <strong>Service providers (sub-processors):</strong> Railway, for cloud hosting and the database; Resend, for
+            email (reminders, password resets and service messages); and Termii, a Nigerian messaging provider, for SMS
+            and WhatsApp where a workspace turns them on. They act on our instructions under written terms that require
+            them to protect the data.
+          </li>
+          <li>
+            <strong>Paystack:</strong> only where a firm has connected its own Paystack account and a client chooses to
+            pay by card (see section 8).
           </li>
           <li>
             <strong>Authorities:</strong> where the law requires it, for example a court order. Where allowed, we will tell
@@ -171,7 +246,7 @@ export default function PrivacyPage() {
       </section>
 
       <section id="transfers" aria-labelledby="transfers-h">
-        <h2 id="transfers-h">7. Where data is stored</h2>
+        <h2 id="transfers-h">10. Where data is stored</h2>
         <p>
           LegalOS runs on cloud infrastructure that may be located outside Nigeria. Where personal data leaves Nigeria we
           rely on the transfer grounds in Part VIII of the NDPA — including appropriate contractual safeguards with our
@@ -180,7 +255,7 @@ export default function PrivacyPage() {
       </section>
 
       <section id="security" aria-labelledby="security-h">
-        <h2 id="security-h">8. How we protect it</h2>
+        <h2 id="security-h">11. How we protect it</h2>
         <ul>
           <li>All traffic is encrypted in transit (HTTPS).</li>
           <li>Two-step sign-in is required for every staff account, with a fresh code before sensitive actions.</li>
@@ -196,12 +271,17 @@ export default function PrivacyPage() {
       </section>
 
       <section id="retention" aria-labelledby="retention-h">
-        <h2 id="retention-h">9. How long we keep it</h2>
+        <h2 id="retention-h">12. How long we keep it</h2>
         <ul>
           <li>
             <strong>Matter data</strong> is kept for as long as the workspace keeps its account, or as the workspace
             instructs. Legal and professional rules often require firms to keep client files for years; the workspace
             decides this.
+          </li>
+          <li>
+            <strong>Conflict checks and due diligence records</strong> cannot be deleted from within LegalOS, so a firm
+            can show what it checked and when. Rules on keeping client identification records may require a firm to keep
+            them for years after a matter ends; the workspace decides, within the law.
           </li>
           <li>
             <strong>Documents and the audit ledger</strong> are append-only by design so the record can be trusted: new
@@ -220,7 +300,7 @@ export default function PrivacyPage() {
       </section>
 
       <section id="rights" aria-labelledby="rights-h">
-        <h2 id="rights-h">10. Your rights</h2>
+        <h2 id="rights-h">13. Your rights</h2>
         <p>Under the NDPA you have the right to:</p>
         <ul>
           <li>be informed about how your data is used (this policy);</li>
@@ -241,16 +321,16 @@ export default function PrivacyPage() {
       </section>
 
       <section id="cookies" aria-labelledby="cookies-h">
-        <h2 id="cookies-h">11. Cookies</h2>
+        <h2 id="cookies-h">14. Cookies</h2>
         <p>
           LegalOS uses only cookies that are strictly necessary to keep you signed in securely: an http-only session
-          cookie and a small cookie that remembers which workspace you are in. We do not use analytics, advertising or
+          cookie, and a second http-only cookie holding your sign-in profile (which workspace you are in, and your name, email and role) so pages load as you. Both are cleared when you sign out. We do not use analytics, advertising or
           social-media cookies, so there is nothing to opt out of.
         </p>
       </section>
 
       <section id="children" aria-labelledby="children-h">
-        <h2 id="children-h">12. Children</h2>
+        <h2 id="children-h">15. Children</h2>
         <p>
           LegalOS is for professional use and is not directed at children. A matter may include information about a
           child (for example, in an estate or property matter); the workspace is responsible for having a lawful basis
@@ -259,7 +339,7 @@ export default function PrivacyPage() {
       </section>
 
       <section id="changes" aria-labelledby="changes-h">
-        <h2 id="changes-h">13. Changes to this policy</h2>
+        <h2 id="changes-h">16. Changes to this policy</h2>
         <p>
           We will post any change here and update the date at the top. If a change materially affects how we use personal
           data, we will tell workspace administrators before it takes effect.
@@ -267,7 +347,7 @@ export default function PrivacyPage() {
       </section>
 
       <section id="contact" aria-labelledby="contact-h">
-        <h2 id="contact-h">14. Contact and complaints</h2>
+        <h2 id="contact-h">17. Contact and complaints</h2>
         <p>
           {COMPANY} ({COMPANY_RC}), {COMPANY_ADDRESS}. Email{' '}
           <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>. If you are not satisfied with our

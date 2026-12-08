@@ -19,6 +19,10 @@ const TOC: Array<[string, string]> = [
   ['use', 'Acceptable use'],
   ['ai', 'AI-assisted features'],
   ['reminders', 'Reminders and deadlines'],
+  ['filings', 'Courts, CAC and evidence'],
+  ['money', 'Client money and payments'],
+  ['messages', 'WhatsApp and client updates'],
+  ['compliance', 'Conflict checks and due diligence'],
   ['fees', 'Fees'],
   ['data', 'Data protection'],
   ['ip', 'Our intellectual property'],
@@ -35,7 +39,7 @@ export default function TermsPage() {
   return (
     <DocumentPage
       title="Terms of use"
-      updated="5 December 2026"
+      updated="8 December 2026"
       toc={TOC}
       intro={
         <p>
@@ -59,8 +63,10 @@ export default function TermsPage() {
         <h2 id="service-h">2. The service</h2>
         <p>
           LegalOS is software for organising legal work: matters, documents, due-diligence checklists, milestones and
-          payment stages, contracts, compliance obligations, deadlines and reminders, fee records, and a portal for
-          clients and other parties. Features available to a workspace depend on the practice areas it enables and any
+          payment stages, contracts, compliance obligations, deadlines and reminders; a court diary; client account
+          ledgers; time, fee records and fee notes; s.84 certificates and court bundles; property completion tracking;
+          company secretarial registers and filings; client updates by portal and WhatsApp; conflict checks and client
+          due diligence; and a portal for clients and other parties. Features available to a workspace depend on the practice areas it enables and any
           plan it subscribes to.
         </p>
       </section>
@@ -72,7 +78,8 @@ export default function TermsPage() {
           MODE is not a law firm and does not provide legal services. Workspaces and their professionals remain fully
           responsible for their advice, judgement, filings, searches, deadlines and compliance with the rules of their
           profession, including the Rules of Professional Conduct for Legal Practitioners. Checklists, templates,
-          extracted terms and computed dates are aids, not guarantees.
+          extracted terms, computed dates, draft certificates, conflict-search results and compliance flags are aids, not
+          guarantees.
         </p>
       </section>
 
@@ -152,18 +159,65 @@ export default function TermsPage() {
         </p>
       </section>
 
+      <section id="filings" aria-labelledby="filings-h">
+        <h2 id="filings-h">10. Courts, CAC and evidence</h2>
+        <p>
+          LegalOS does not file anything with a court, the Corporate Affairs Commission, a land registry or any other
+          authority. Filing deadlines are worked out from the rules and dates you enter and the court calendars we hold,
+          which may not reflect every rule change, practice direction or court closure; check them. A draft s.84
+          certificate is wording for a lawyer to settle and a proper person to sign; whether it satisfies the Evidence Act
+          and a particular court is for you. Court bundles are built from the documents you choose, in the order you set.
+        </p>
+      </section>
+
+      <section id="money" aria-labelledby="money-h">
+        <h2 id="money-h">11. Client money and payments</h2>
+        <p>
+          LegalOS does not hold, receive or move money. Client account ledgers, reconciliations and fee notes record what
+          the workspace tells us happened in its own bank accounts. The workspace remains responsible for keeping client
+          money separate, for its accounts, for tax, and for complying with the rules that govern client money.
+        </p>
+        <p>
+          If a workspace connects its own Paystack account, card payments are made to that account under Paystack’s terms,
+          and any refund, chargeback or dispute is between the workspace, its client and Paystack. The workspace keeps its
+          Paystack secret key confidential and may remove it at any time.
+        </p>
+      </section>
+
+      <section id="messages" aria-labelledby="messages-h">
+        <h2 id="messages-h">12. WhatsApp and client updates</h2>
+        <p>
+          A workspace must send WhatsApp updates only to people who have agreed to receive them, record how they agreed,
+          and respect a request to stop. It is responsible for what its updates say: keep them to plain facts, and do not
+          send advice or privileged material by WhatsApp. WhatsApp messages travel through Termii and Meta’s WhatsApp
+          service under their terms, and may be delayed, refused or not delivered. The portal copy of each update is the
+          record.
+        </p>
+      </section>
+
+      <section id="compliance" aria-labelledby="compliance-h">
+        <h2 id="compliance-h">13. Conflict checks and due diligence</h2>
+        <p>
+          A conflict search finds only names that have been entered in LegalOS, and its name matching can miss a match or
+          suggest a wrong one. Deciding whether there is a conflict, and whether it can be waived, is a professional
+          judgement for the workspace. Client due diligence, risk ratings and cash-limit flags help a workspace keep its
+          records; they do not satisfy its anti-money-laundering obligations on their own. LegalOS does not make reports
+          to the Nigerian Financial Intelligence Unit or any other authority; that decision stays with the workspace.
+        </p>
+      </section>
+
       <section id="fees" aria-labelledby="fees-h">
-        <h2 id="fees-h">10. Fees</h2>
+        <h2 id="fees-h">14. Fees</h2>
         <p>
           Where a workspace subscribes to a paid plan, the price, billing period and payment terms shown when it subscribes
           (or in its order form) apply. Fees are exclusive of VAT and other taxes unless stated. If fees are unpaid after
-          notice, we may suspend the workspace under section 14. We will give at least 30 days’ notice of any price change,
+          notice, we may suspend the workspace under section 18. We will give at least 30 days’ notice of any price change,
           and it takes effect from the next billing period.
         </p>
       </section>
 
       <section id="data" aria-labelledby="data-h">
-        <h2 id="data-h">11. Data protection</h2>
+        <h2 id="data-h">15. Data protection</h2>
         <p>
           For personal data in your content, the workspace is the data controller and MODE is its data processor. We will
           process that data only on the workspace’s documented instructions (these terms and its use of LegalOS), keep it
@@ -176,7 +230,7 @@ export default function TermsPage() {
       </section>
 
       <section id="ip" aria-labelledby="ip-h">
-        <h2 id="ip-h">12. Our intellectual property</h2>
+        <h2 id="ip-h">16. Our intellectual property</h2>
         <p>
           LegalOS, its software, design and documentation belong to MODE and its licensors. We give you a non-exclusive,
           non-transferable right to use LegalOS during your subscription for your internal business purposes. If you send
@@ -185,7 +239,7 @@ export default function TermsPage() {
       </section>
 
       <section id="availability" aria-labelledby="availability-h">
-        <h2 id="availability-h">13. Availability and changes</h2>
+        <h2 id="availability-h">17. Availability and changes</h2>
         <p>
           We work to keep LegalOS available and secure, but it may occasionally be unavailable for maintenance, upgrades or
           reasons beyond our control. We may improve or change features; if we remove something a workspace materially
@@ -194,7 +248,7 @@ export default function TermsPage() {
       </section>
 
       <section id="suspension" aria-labelledby="suspension-h">
-        <h2 id="suspension-h">14. Suspension and termination</h2>
+        <h2 id="suspension-h">18. Suspension and termination</h2>
         <p>
           A workspace may stop using LegalOS at any time. We may suspend or end access — for one user or a whole workspace —
           if fees remain unpaid after notice, if these terms are seriously breached, to protect the security of LegalOS or
@@ -205,7 +259,7 @@ export default function TermsPage() {
       </section>
 
       <section id="liability" aria-labelledby="liability-h">
-        <h2 id="liability-h">15. Warranties and liability</h2>
+        <h2 id="liability-h">19. Warranties and liability</h2>
         <p>
           We will provide LegalOS with reasonable skill and care. Beyond that, and to the extent the law allows, LegalOS is
           provided “as is”, without other warranties, including that it will be error-free or suit a particular purpose.
@@ -217,8 +271,9 @@ export default function TermsPage() {
             opportunity;
           </li>
           <li>
-            MODE is not liable for loss caused by a missed deadline, filing or reminder, or by reliance on unverified
-            AI-proposed information, where the workspace’s own professional checks would have prevented it; and
+            MODE is not liable for loss caused by a missed hearing, deadline, filing, reminder or message, by a conflict
+            or compliance check that missed something, or by reliance on unverified AI-proposed information or draft
+            documents, where the workspace’s own professional checks would have prevented it; and
           </li>
           <li>
             each party’s total liability arising from these terms in any 12-month period is limited to the fees the
@@ -232,7 +287,7 @@ export default function TermsPage() {
       </section>
 
       <section id="indemnity" aria-labelledby="indemnity-h">
-        <h2 id="indemnity-h">16. Indemnity</h2>
+        <h2 id="indemnity-h">20. Indemnity</h2>
         <p>
           A workspace will compensate MODE for reasonable losses and costs arising from third-party claims caused by its
           content or by its users’ breach of section 7 (Acceptable use) or of the law.
@@ -240,7 +295,7 @@ export default function TermsPage() {
       </section>
 
       <section id="law" aria-labelledby="law-h">
-        <h2 id="law-h">17. Governing law and disputes</h2>
+        <h2 id="law-h">21. Governing law and disputes</h2>
         <p>
           These terms are governed by the laws of the Federal Republic of Nigeria. If a dispute arises, the parties will
           first try in good faith to settle it within 30 days of written notice. If they cannot, it will be referred to
@@ -250,7 +305,7 @@ export default function TermsPage() {
       </section>
 
       <section id="general" aria-labelledby="general-h">
-        <h2 id="general-h">18. General</h2>
+        <h2 id="general-h">22. General</h2>
         <ul>
           <li>We may update these terms. We will post changes here and give workspace administrators at least 30 days’ notice of material changes; continuing to use LegalOS after that means you accept them.</li>
           <li>Neither party is responsible for delays caused by events beyond its reasonable control.</li>
@@ -262,7 +317,7 @@ export default function TermsPage() {
       </section>
 
       <section id="contact" aria-labelledby="contact-h">
-        <h2 id="contact-h">19. Contact</h2>
+        <h2 id="contact-h">23. Contact</h2>
         <p>
           {COMPANY} ({COMPANY_RC}), {COMPANY_ADDRESS}. Email{' '}
           <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>. Legal notices may be sent to that address or email.

@@ -172,6 +172,37 @@ a {
   overflow-x: auto;
   scrollbar-width: none;
 }
+.navbar::-webkit-scrollbar {
+  display: none;
+}
+/* Phones: fade the edge that has more links beyond it. */
+.navbar[data-more-right] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+}
+.navbar[data-more-left] {
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+}
+.navbar[data-more-left][data-more-right] {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+}
+/* Wider screens: show every link, wrapping onto another row when needed. */
+@media (min-width: 48rem) {
+  .navbar {
+    overflow-x: visible;
+  }
+  .navbar ul {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+  .navbar[data-more-left],
+  .navbar[data-more-right] {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
 .navbar ul {
   list-style: none;
   display: flex;

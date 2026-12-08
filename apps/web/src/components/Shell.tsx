@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { homeFor, useSession, type SessionMode } from '@/lib/client/session';
 import { AnnouncementBanner } from './AnnouncementBanner';
 import { FlashArea, Loading, useApiQuery } from './ui';
@@ -94,6 +94,61 @@ function WorkspaceSwitcher() {
   );
 }
 
+/**
+ * Main menu. On wide screens every link shows, wrapping onto a second row if
+ * needed. On phones it scrolls sideways: the current page is scrolled into
+ * view, and a fade at the edge shows when more links are off-screen.
+ */
+function NavBar({
+  items,
+  isCurrent,
+  pathname,
+}: {
+  items: Array<{ href: string; label: string }>;
+  isCurrent: (href: string) => boolean;
+  pathname: string;
+}) {
+  const ref = useRef<HTMLElement>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+  const measure = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    setEdges({ left: el.scrollLeft > 4, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4 });
+  }, []);
+  useEffect(() => {
+    const el = ref.current;
+    const current = el?.querySelector<HTMLElement>('a[aria-current="page"]');
+    if (el && current && el.scrollWidth > el.clientWidth) {
+      el.scrollLeft = current.offsetLeft - (el.clientWidth - current.offsetWidth) / 2;
+    }
+    measure();
+  }, [pathname, measure]);
+  useEffect(() => {
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [measure]);
+  return (
+    <nav
+      ref={ref}
+      className="navbar"
+      aria-label="Main"
+      data-more-left={edges.left || undefined}
+      data-more-right={edges.right || undefined}
+      onScroll={measure}
+    >
+      <ul>
+        {items.map((item) => (
+          <li key={item.href}>
+            <Link href={item.href} aria-current={isCurrent(item.href) ? 'page' : undefined}>
+              {item.label}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </nav>
+  );
+}
+
 export function Shell({ mode, children }: { mode: SessionMode; children: ReactNode }) {
   const { status, profile, logout } = useSession();
   const router = useRouter();
@@ -145,17 +200,7 @@ export function Shell({ mode, children }: { mode: SessionMode; children: ReactNo
           </button>
         </div>
       </header>
-      <nav className="navbar" aria-label="Main">
-        <ul>
-          {NAV[mode].map((item) => (
-            <li key={item.href}>
-              <Link href={item.href} aria-current={isCurrent(item.href) ? 'page' : undefined}>
-                {item.label}
-              </Link>
-            </li>
-          ))}
-        </ul>
-      </nav>
+      <NavBar items={NAV[mode]} isCurrent={isCurrent} pathname={pathname} />
       {/* Keyed by workspace so a switch remounts the page and reloads its data. */}
       <FlashArea resetKey={pathname}>
         <main id="main" className="page" key={profile.tenant?.id ?? mode}>

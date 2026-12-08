@@ -1049,6 +1049,36 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
     check('firm sees the signed contract', /Contract of sale/.test(done) && /Signed by everyone/.test(done), done.slice(0, 200));
     await shot('23a-signatures-firm');
     await noOverflow('signatures firm page');
+
+    // On a laptop every menu link is visible without scrolling the menu.
+    for (const width of [1280, 1024]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForTimeout(200);
+      const nav = page.getByRole('navigation', { name: 'Main' });
+      const fits = await nav.evaluate((el, w) => {
+        const links = [...el.querySelectorAll('a')];
+        return {
+          scrolls: el.scrollWidth > el.clientWidth + 1,
+          hidden: links.filter((a) => a.getBoundingClientRect().right > w + 1).map((a) => a.textContent),
+          count: links.length,
+        };
+      }, width);
+      check(`all ${fits.count} menu links visible at ${width}px`, !fits.scrolls && fits.hidden.length === 0, JSON.stringify(fits));
+      if (width === 1280) await shot('23b-nav-laptop');
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(200);
+    const phoneNav = await page.getByRole('navigation', { name: 'Main' }).evaluate((el) => ({
+      current: el.querySelector('a[aria-current="page"]')?.textContent,
+      visible: (() => {
+        const a = el.querySelector('a[aria-current="page"]');
+        if (!a) return false;
+        const r = a.getBoundingClientRect();
+        return r.left >= 0 && r.right <= window.innerWidth;
+      })(),
+      fade: el.hasAttribute('data-more-left') || el.hasAttribute('data-more-right'),
+    }));
+    check('on a phone the current menu item is scrolled into view, with a fade showing more', phoneNav.visible && phoneNav.fade, JSON.stringify(phoneNav));
     await page.goto(`${matterUrl}?tab=documents`);
     check('signed PDF is the new version in the vault', (await page.locator('text=contract-of-sale-signed.pdf').count()) >= 1 || /v2/.test(await page.locator('#vault ~ ul > li', { hasText: 'Contract of sale' }).innerText()));
   }

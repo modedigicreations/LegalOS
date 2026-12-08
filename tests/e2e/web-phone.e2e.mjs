@@ -134,8 +134,12 @@ const openDetails = (summary) => page.locator('summary', { hasText: summary }).f
 try {
   // ---------- register ----------
   await page.goto(`${WEB}/`);
-  await page.getByRole('heading', { level: 1, name: /Every matter, deadline and document/ }).waitFor();
+  await page.getByRole('heading', { level: 1, name: /Run your whole practice/ }).waitFor();
   check('landing page renders', true);
+  {
+    const modules = (await page.locator('#features').innerText()).toLowerCase();
+    check('landing lists all eight new tools', ['Court diary', 'Client account', 'Fee notes', 's.84', 'Completions', 'CAC', 'WhatsApp', 'Conflict checks'].every((t) => modules.includes(t.toLowerCase())), modules.slice(0, 120));
+  }
   await shot('00-landing');
   await noOverflow('landing');
   check(
@@ -148,6 +152,8 @@ try {
   ]) {
     await page.locator('footer').getByRole('link', { name: link }).click();
     await page.getByRole('heading', { level: 1, name: heading }).waitFor();
+    const doc = await page.locator('main').innerText();
+    check(`${link} covers the new features`, /WhatsApp/.test(doc) && /[Cc]onflict/.test(doc) && /Paystack/.test(doc), '');
     await shot(name);
     await noOverflow(link);
     await page.goto(`${WEB}/`);
@@ -156,7 +162,7 @@ try {
   await page.waitForURL(/\/login/);
   await shot('01-login');
   await page.getByRole('link', { name: /Back to LegalOS home/ }).click();
-  await page.getByRole('heading', { level: 1, name: /Every matter, deadline and document/ }).waitFor();
+  await page.getByRole('heading', { level: 1, name: /Run your whole practice/ }).waitFor();
   check('sign-in page links back to the landing page', true);
   await page.goto(`${WEB}/login`);
   await noOverflow('login');

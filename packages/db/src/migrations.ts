@@ -1153,6 +1153,10 @@ AS $$
 DECLARE
   v_count integer;
 BEGIN
+  -- Background workers only: never from inside a signed-in request.
+  IF app_mode() <> 'NONE' THEN
+    RAISE EXCEPTION 'WORKER_ONLY' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   WITH flipped AS (
     UPDATE obligations o
        SET status = 'OVERDUE', updated_at = p_now
@@ -1209,6 +1213,10 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
+  -- Background workers only: never from inside a signed-in request.
+  IF app_mode() <> 'NONE' THEN
+    RAISE EXCEPTION 'WORKER_ONLY' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   -- Never deliver to someone who has since lost access, or for a closed obligation.
   UPDATE reminder_outbox r
      SET status = 'CANCELLED', last_error = 'RECIPIENT_OR_OBLIGATION_NO_LONGER_ELIGIBLE'
@@ -1262,6 +1270,10 @@ AS $$
 DECLARE
   v_status text;
 BEGIN
+  -- Background workers only: never from inside a signed-in request.
+  IF app_mode() <> 'NONE' THEN
+    RAISE EXCEPTION 'WORKER_ONLY' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   UPDATE reminder_outbox r
      SET status = CASE
                     WHEN p_ok THEN 'SENT'
@@ -2437,6 +2449,10 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
+  -- Background workers only: never from inside a signed-in request.
+  IF app_mode() <> 'NONE' THEN
+    RAISE EXCEPTION 'WORKER_ONLY' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   UPDATE client_update_deliveries d
      SET status = 'CANCELLED', last_error = 'NO_LONGER_OPTED_IN'
    WHERE d.status = 'PENDING'
@@ -2477,6 +2493,10 @@ AS $$
 DECLARE
   v_status text;
 BEGIN
+  -- Background workers only: never from inside a signed-in request.
+  IF app_mode() <> 'NONE' THEN
+    RAISE EXCEPTION 'WORKER_ONLY' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   UPDATE client_update_deliveries d
      SET status = CASE
                     WHEN p_outcome = 'SENT' THEN 'SENT'
@@ -2616,8 +2636,10 @@ BEGIN
     FROM names n JOIN m ON m.id = n.mid
    WHERE n.nm IS NOT NULL AND char_length(n.nm) > 1
   UNION ALL
-  SELECT DISTINCT 'DECLINED_ENQUIRY', NULL::uuid, NULL::text, cc.description, false, nm.value->>'name'
-    FROM conflict_checks cc, jsonb_array_elements(cc.names) nm
+  -- A declined check run on a restricted matter stays masked like that matter.
+  SELECT DISTINCT 'DECLINED_ENQUIRY', cc.matter_id, dm.reference_code, cc.description, coalesce(dm.is_restricted, false), nm.value->>'name'
+    FROM conflict_checks cc CROSS JOIN LATERAL jsonb_array_elements(cc.names) nm
+    LEFT JOIN matters dm ON dm.id = cc.matter_id
    WHERE cc.tenant_id = v_tenant AND cc.status = 'DECLINED';
 END;
 $$;

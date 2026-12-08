@@ -218,7 +218,9 @@ export function saveBase64File(fileName: string, mimeType: string, contentBase64
   const bin = atob(contentBase64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+  // Always a plain download: never let an uploaded file render in this origin.
+  void mimeType;
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
   const a = document.createElement('a');
   a.href = url;
   a.download = fileName;

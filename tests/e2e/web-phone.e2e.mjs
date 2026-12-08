@@ -812,6 +812,8 @@ Certificate of Occupancy No. LA/2019/4471. Governor's consent application must b
   // ---------- proxy hardening ----------
   const blocked = await page.evaluate(async () => (await fetch('/api/backend/auth/refresh', { method: 'POST', body: '{}' })).status);
   check('proxy refuses session endpoints', blocked === 404, String(blocked));
+  const blockedCase = await page.evaluate(async () => (await fetch('/api/backend/Auth/Login-Workspace', { method: 'POST', body: '{}' })).status);
+  check('proxy refuses session endpoints in any letter case', blockedCase === 404, String(blockedCase));
   const traversal = await page.evaluate(async () => (await fetch('/api/backend/..%2F..%2Fetc/passwd')).status);
   check('proxy refuses path traversal', traversal === 404, String(traversal));
   const crossSite = await fetch(`${WEB}/api/session/refresh`, {

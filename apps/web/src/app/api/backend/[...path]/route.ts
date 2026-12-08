@@ -25,7 +25,8 @@ async function forward(req: NextRequest, ctx: RouteContext<'/api/backend/[...pat
     return NextResponse.json({ message: 'Not found.' }, { status: 404 });
   }
   const joined = path.join('/');
-  if (BLOCKED.has(joined)) {
+  // The API matches routes case-insensitively, so the block list must too.
+  if (BLOCKED.has(joined.toLowerCase())) {
     return NextResponse.json({ message: 'Not found.' }, { status: 404 });
   }
   if (req.method !== 'GET' && !isSameOrigin(req)) return forbiddenOrigin();

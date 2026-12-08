@@ -399,6 +399,9 @@ export class ComplianceService {
       [partyId, matterId],
     );
     if (!r.rows[0]) throw new NotFoundException('Not a party on this matter.');
+    if (!['CLIENT', 'BUYER', 'SELLER'].includes(r.rows[0].party_role)) {
+      throw new BadRequestException('Due diligence is recorded for clients, buyers and sellers only.');
+    }
     return r.rows[0];
   }
 

@@ -44,6 +44,7 @@ import {
 import {
   assertEligibleResponsible,
   cancelPendingReminders,
+  formatLagosDate,
   scheduleObligationReminders,
 } from './reminder-schedule.js';
 
@@ -186,7 +187,7 @@ export class ObligationsService {
         await client.query(
           `INSERT INTO timeline_events (tenant_id, matter_id, event_type, summary, actor_label)
            VALUES ($1,$2,'OBLIGATION_CREATED',$3,$4)`,
-          [actor.tenantId, matterId, `Obligation "${input.title}" set for ${dueDate.toISOString().slice(0, 10)}.`, actor.email],
+          [actor.tenantId, matterId, `Obligation "${input.title}" set for ${formatLagosDate(dueDate)}.`, actor.email],
         );
         await this.audit.appendEvent(client, {
           tenantId: actor.tenantId,

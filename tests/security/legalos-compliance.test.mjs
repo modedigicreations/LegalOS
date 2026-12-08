@@ -42,7 +42,7 @@ const NAIRA = 100;
 describe('LegalOS compliance and conflict check', () => {
   let tmpRoot, pgCluster, app, baseUrl, adminPool, appPool;
   let auth, partnerAuth, lawyerAuth, financeAuth, otherFirmAuth;
-  let matterId, restrictedId, otherMatterDoc, idDoc, emekaPartyId, restrictedPartyId;
+  let matterId, restrictedId, otherMatterDoc, idDoc, emekaPartyId, restrictedPartyId, counterpartyId;
   let declinedCheckId, waivedCheckId, accountId;
 
   const post = (route, body, headers = auth) => apiFetch(baseUrl, route, { method: 'POST', headers, body });
@@ -102,6 +102,7 @@ describe('LegalOS compliance and conflict check', () => {
     emekaPartyId = emeka.body.partyId ?? emeka.body.id;
     const cp = await party(matterId, { email: 'legal@lekki.ng', fullName: 'Bisi Adewale', organizationName: 'Lekki Estates Limited', partyRole: 'COUNTERPARTY' });
     assert.equal(cp.status, 201, JSON.stringify(cp.body));
+    counterpartyId = cp.body.partyId ?? cp.body.id;
 
     const r = await post('/api/v1/matters', { title: 'Confidential: Folake Adebayo-Smith estate', referenceCode: 'AL-SECRET-9', module: 'PROPERTY', isRestricted: true });
     assert.equal(r.status, 201, JSON.stringify(r.body));
@@ -343,6 +344,55 @@ describe('LegalOS compliance and conflict check', () => {
     assert.equal(ov.cashOverLimit[0].note.startsWith('Client insisted'), true);
     const audit = await adminPool.query(`SELECT canonical_payload_json AS p FROM audit_events WHERE entity_id = $1`, [noted.body.id]);
     assert.ok(audit.rows.some((r) => JSON.parse(r.p).overCashLimit === true || JSON.parse(r.p).payload?.overCashLimit === true));
+  });
+
+  it('a declined enquiry on a restricted matter stays masked in later searches', async () => {
+    const secret = await post('/api/v1/compliance/conflict-checks', {
+      description: 'Confidential: Adaeze Nwachukwu-Bright succession dispute',
+      matterId: restrictedId,
+      names: [{ name: 'Adaeze Nwachukwu-Bright', side: 'OTHER_SIDE' }, { name: 'Emeka Okoro', side: 'RELATED' }],
+    });
+    assert.equal(secret.status, 201, JSON.stringify(secret.body));
+    const d = await post(`/api/v1/compliance/conflict-checks/${secret.body.id}/decision`, { decision: 'DECLINED', note: 'Acting for the other beneficiaries already.' });
+    assert.equal(d.status, 200, JSON.stringify(d.body));
+    const later = await check([{ name: 'Adaeze Nwachukwu Bright', side: 'CLIENT' }]);
+    const text = JSON.stringify(later.body);
+    assert.ok(!text.includes('succession') && !text.includes('AL-SECRET-9'), text);
+    assert.ok(later.body.hiddenHits.some((h) => h.sourceLabel === 'Named in an enquiry we declined'));
+    const mp = await get(`/api/v1/compliance/conflict-checks/${later.body.id}`);
+    assert.ok(mp.body.hits.some((h) => h.source === 'DECLINED_ENQUIRY' && /succession/.test(h.enquiry)));
+  });
+
+  it('due diligence is for client-side parties only', async () => {
+    const r = await post(
+      `/api/v1/matters/${matterId}/parties/${counterpartyId}/cdd`,
+      { clientType: 'COMPANY', idType: 'CAC_CERTIFICATE', idNumberLast4: '9911', verifiedOn: lagosToday(), risk: 'LOW', beneficialOwners: [{ name: 'Bisi Adewale', percent: 100 }] },
+      lawyerAuth,
+    );
+    assert.equal(r.status, 400, JSON.stringify(r.body));
+  });
+
+  it('background-worker functions refuse to run inside a signed-in session', async () => {
+    const c = await appPool.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query("SELECT set_config('app.mode', 'WORKSPACE', true)");
+      await assert.rejects(c.query('SELECT * FROM legalos_claim_due_reminders(now(), 10, 60)'), /WORKER_ONLY/);
+      await c.query('ROLLBACK');
+      for (const sql of [
+        'SELECT * FROM legalos_claim_client_update_deliveries(now(), 10, 60)',
+        'SELECT legalos_mark_overdue_obligations(now())',
+      ]) {
+        await c.query('BEGIN');
+        await c.query("SELECT set_config('app.mode', 'PORTAL', true)");
+        await assert.rejects(c.query(sql), /WORKER_ONLY/);
+        await c.query('ROLLBACK');
+      }
+      // Outside any session they still work for the workers.
+      await c.query('SELECT * FROM legalos_claim_due_reminders(now(), 0, 60)');
+    } finally {
+      c.release();
+    }
   });
 
   it('keeps firms apart', async () => {

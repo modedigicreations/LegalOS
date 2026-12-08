@@ -454,7 +454,7 @@ export class PropertyCompletionService {
           .pop();
         const deadlines = v.steps.filter((s) => s.deadline).map((s) => ({ step: s.code, label: s.label, ...s.deadline! }));
         deadlines.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-        const since = lastDone ?? m.created_at.toISOString().slice(0, 10);
+        const since = lastDone ?? lagosToday(m.created_at);
         const idleDays = Math.max(0, Math.round((Date.parse(today) - Date.parse(since)) / 86_400_000));
         return {
           matterId: m.id,

@@ -35,7 +35,7 @@ function RecordFee({ matterId, dossier, scales, onDone }: { matterId: string; do
   const { api } = useSession();
   const [type, setType] = useState<'TIME' | 'FIXED_FEE' | 'DISBURSEMENT'>('TIME');
   const [description, setDescription] = useState('');
-  const [workDate, setWorkDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [workDate, setWorkDate] = useState(() => new Date(Date.now() + 3_600_000).toISOString().slice(0, 10));
   const [hours, setHours] = useState('');
   const [rate, setRate] = useState('');
   const [amount, setAmount] = useState('');
